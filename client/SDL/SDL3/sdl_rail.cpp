@@ -550,7 +550,7 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
 	if (_sentWorkArea.w == 0)
 	{
 		SDL_Rect usable{};
-		if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable))
+		if (railDisplayRect(SDL_GetPrimaryDisplay(), true, usable))
 			sendWorkArea(usable);
 	}
 
@@ -1126,9 +1126,9 @@ void SdlRail::nativeResize(void* userdata, SDL_WindowID id, int moveType, bool e
 		return;
 	int x = 0;
 	int y = 0;
-	int w = 0;
-	int h = 0;
-	SDL_GetWindowSize(appWindow->window(), &w, &h);
+	const SDL_Point size = appWindow->localSize();
+	const int w = size.x;
+	const int h = size.y;
 	SDL_GetWindowPosition(appWindow->window(), &x, &y);
 	WLog_DBG(TAG, "native resize end id=0x%08" PRIx64 " %d,%d %dx%d", appWindow->id(), x, y, w, h);
 	rail->reportAndAdopt(appWindow, x, y, w, h);
@@ -1323,14 +1323,14 @@ void SdlRail::reportMaximizedWorkArea(SdlRailWindow* appWindow)
 	/* Ignore unconfirmed maximize states that still include resize insets. */
 	if ((SDL_GetWindowFlags(appWindow->window()) & SDL_WINDOW_MAXIMIZED) == 0)
 		return;
-	int w = 0;
-	int h = 0;
-	SDL_GetWindowSize(appWindow->window(), &w, &h);
+	const SDL_Point size = appWindow->localSize();
+	const int w = size.x;
+	const int h = size.y;
 	if ((w <= 0) || (h <= 0))
 		return;
 	/* Clip work area within primary display bounds. */
 	SDL_Rect primary{};
-	if (!SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &primary))
+	if (!railDisplayRect(SDL_GetPrimaryDisplay(), false, primary))
 		return;
 	/* Without readable positions a maximized window is taken to be on the primary monitor. */
 	int x = primary.x;
@@ -1348,7 +1348,17 @@ void SdlRail::syncGeometry(SDL_WindowID id)
 {
 	std::unique_lock lock(_windowsLock);
 	auto* w = getWindowBySdlId(id);
-	if (!w || !w->window() || w->isDeleted() || w->isPopup())
+	if (!w || !w->window() || w->isDeleted())
+		return;
+	/* A new pixel density under a size we set: apply that size again. */
+	std::ignore = w->localSize();
+	if (w->takeDensityChange())
+	{
+		if (!sdl_push_user_event(SDL_EVENT_USER_UPDATE))
+			WLog_WARN(TAG, "sdl_push_user_event failed");
+		return;
+	}
+	if (w->isPopup())
 		return;
 
 	/* Geometry is server/WM-owned when maximized or minimized. */
@@ -1366,9 +1376,9 @@ void SdlRail::syncGeometry(SDL_WindowID id)
 	    w->stateTransitionPending() || w->awaitingRestoreRect() || w->insetsStale())
 		return;
 
-	int lw = 0;
-	int lh = 0;
-	SDL_GetWindowSize(w->window(), &lw, &lh);
+	const SDL_Point size = w->localSize();
+	int lw = size.x;
+	int lh = size.y;
 	if ((lw <= 0) || (lh <= 0))
 		return;
 
@@ -1482,9 +1492,9 @@ void SdlRail::completeWaylandResize(bool definitive)
 		return;
 
 	(void)SDL_SyncWindow(appWindow->window());
-	int w = 0;
-	int h = 0;
-	SDL_GetWindowSize(appWindow->window(), &w, &h);
+	const SDL_Point size = appWindow->localSize();
+	const int w = size.x;
+	const int h = size.y;
 
 	/* Derive Wayland origin from anchor edge. */
 	const SDL_Rect start = appWindow->outerRect();
@@ -1523,9 +1533,9 @@ void SdlRail::completeLocalMoveIfPending()
 
 	int x = 0;
 	int y = 0;
-	int w = 0;
-	int h = 0;
-	SDL_GetWindowSize(appWindow->window(), &w, &h);
+	const SDL_Point size = appWindow->localSize();
+	int w = size.x;
+	int h = size.y;
 	SDL_GetWindowPosition(appWindow->window(), &x, &y);
 	const bool isMove = (drag.type == RAIL_WMSZ_MOVE);
 	const SDL_Rect start = appWindow->outerRect(); /* position frozen at drag start */
