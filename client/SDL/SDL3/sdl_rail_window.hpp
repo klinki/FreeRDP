@@ -156,8 +156,9 @@ class SdlRailWindow
 	void setStyle(uint32_t style, uint32_t exStyle);
 	void setTitle(const std::string& title);
 	void setVisible(bool visible);
-	/* Window icon (WindowIcon/WindowCachedIcon orders); applied in reconcile. */
-	void setIcon(const SdlRailIcon& icon);
+	/* Window icon (WindowIcon/WindowCachedIcon orders); applied in reconcile. Once a big icon
+	 * has arrived, small ones are ignored. */
+	void setIcon(const SdlRailIcon& icon, bool big);
 
 	/* --- main thread only (SDL window ops) --- */
 
@@ -299,6 +300,7 @@ class SdlRailWindow
 	std::string _title = "RdpRailWindow";
 	SdlRailIcon _icon;
 	bool _iconDirty = false;
+	bool _hasBigIcon = false;
 	bool _visible = false;
 	bool _geometryDirty = true;
 	bool _titleDirty = false;

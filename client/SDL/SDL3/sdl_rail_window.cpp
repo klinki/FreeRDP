@@ -748,9 +748,12 @@ void SdlRailWindow::setVisible(bool visible)
 	_visible = visible;
 }
 
-void SdlRailWindow::setIcon(const SdlRailIcon& icon)
+void SdlRailWindow::setIcon(const SdlRailIcon& icon, bool big)
 {
 	std::unique_lock lock(_gfxLock);
+	if (_hasBigIcon && !big)
+		return;
+	_hasBigIcon = big;
 	_icon = icon;
 	_iconDirty = true;
 }
