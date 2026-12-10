@@ -55,6 +55,9 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	char* cliprdr_file_apple_new_download_dir(void);
 
+	/** Invalidate lazy pasteboard items on the main thread, keeping completed files. */
+	void cliprdr_file_apple_invalidate(void);
+
 	/** Stop answering for offered items and remove all downloaded files. */
 	void cliprdr_file_apple_detach(void);
 

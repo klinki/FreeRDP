@@ -3005,6 +3005,46 @@ BOOL cliprdr_file_context_has_local_support(CliprdrFileContext* file)
 #endif
 }
 
+BOOL cliprdr_file_context_uses_native_pasteboard(void)
+{
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	return TRUE;
+#else
+	return FALSE;
+#endif
+}
+
+void cliprdr_file_context_invalidate_native_offer(void)
+{
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	cliprdr_file_apple_invalidate();
+#endif
+}
+
+BOOL cliprdr_file_context_offer_native_files(CliprdrFileContext* file, const void* data, size_t size,
+                                              cliprdr_file_context_data_fkt fkt, void* userdata,
+                                              const char** mime_types, size_t count)
+{
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	if (!file->context || !data || !apple_set_server_files(file, data, size))
+		return FALSE;
+
+	WLog_Print(file->log, WLOG_DEBUG, "offering %" PRIuz " server files (%" PRIu32 " entries)",
+	           file->apple_top_level_count, file->apple_files_count);
+	return cliprdr_file_apple_offer(file->apple_top_level_count, apple_provide_file, file,
+	                                mime_types, count, fkt, userdata);
+#else
+	WINPR_UNUSED(file);
+	WINPR_UNUSED(data);
+	WINPR_UNUSED(size);
+	WINPR_UNUSED(fkt);
+	WINPR_UNUSED(userdata);
+	WINPR_UNUSED(mime_types);
+	WINPR_UNUSED(count);
+	return FALSE;
+#endif
+}
+
 BOOL cliprdr_file_context_set_local_clipboard_data(CliprdrFileContext* file,
                                                    cliprdr_file_context_data_fkt fkt,
                                                    void* userdata, const char** mime_types,
@@ -3030,13 +3070,8 @@ BOOL cliprdr_file_context_set_local_clipboard_data(CliprdrFileContext* file,
 	/* Only the file list is fetched now, the contents follow on paste */
 	size_t size = 0;
 	const void* data = fkt(userdata, "FileGroupDescriptorW", &size);
-	if (!data || !apple_set_server_files(file, data, size))
-		return FALSE;
-
-	WLog_Print(file->log, WLOG_DEBUG, "offering %" PRIuz " server files (%" PRIu32 " entries)",
-	           file->apple_top_level_count, file->apple_files_count);
-	return cliprdr_file_apple_offer(file->apple_top_level_count, apple_provide_file, file,
-	                                mime_types, count, fkt, userdata);
+	return cliprdr_file_context_offer_native_files(file, data, size, fkt, userdata, mime_types,
+	                                               count);
 #else
 	WINPR_UNUSED(file);
 	WINPR_UNUSED(fkt);

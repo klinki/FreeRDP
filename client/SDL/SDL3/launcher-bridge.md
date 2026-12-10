@@ -262,3 +262,21 @@ suppressed output stays suppressed. Combined redraw waits for successful resume.
 Requests and stage results log the mode without frame content or credentials.
 No decoder reset, codec change, remote input, or normal-session reconnect is
 performed by these methods. Packet success is not proof of visual recovery.
+
+## Clipboard file-transfer work
+
+The macOS SDL client requests remote file descriptors without waiting on the
+SDL event thread. Only after the channel response arrives does it publish
+native file URLs. A failed descriptor response is not retried through the
+URI-list aliases. Clipboard format-data replies are untagged: a superseded
+request keeps the wire slot until its reply is drained, and new offers never
+reuse its data. If a peer never replies, the native path can recover on
+reconnect; the window does not wait on that request. Existing native file bytes
+on Finder paste still use the synchronous provider, so this is not yet a full
+large-file paste fix.
+
+A separate launcher capability is proposed for explicitly receiving copied
+files to a chosen folder. That command will need a worker owned by the live
+clipboard channel, a pinned descriptor snapshot, cancellation on clipboard
+change and disconnect, and rate-limited progress events over the existing
+socket. Do not advertise a new capability until those commands actually work.
