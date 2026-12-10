@@ -291,6 +291,14 @@ bool sdlClip::uninit(CliprdrClientContext* clip)
 	_ctx = nullptr;
 	clip->custom = nullptr;
 	_server_requests.clear();
+	if (cliprdr_file_context_uses_native_pasteboard())
+	{
+		_request_queue = {};
+		_current_mimetypes.clear();
+		_file_offer.disconnect();
+		_native_wait_for_late_response = false;
+		std::ignore = ResetEvent(_event);
+	}
 	return true;
 }
 
@@ -337,12 +345,39 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		/* The channel thread replaces _current_mimetypes on every server format list, so take
 		 * them under the lock instead of trusting pointers carried in the event. */
 		std::vector<std::string> mimes;
+		std::vector<std::uint8_t> descriptors;
+		bool deferNativeOffer = false;
 		{
 			ClipboardLockGuard systemlock(_system);
 			std::scoped_lock lock(_lock);
-			mimes.swap(_current_mimetypes);
-			if (!mimes.empty())
-				_cache_data.clear();
+			if (_file_offer.waiting() && !_native_wait_for_late_response && _request_queue.empty())
+			{
+				const auto formatId = _file_offer.start();
+				if (formatId)
+				{
+					const CLIPRDR_FORMAT_DATA_REQUEST request = { { CB_TYPE_NONE, 0, 0 },
+					                                               formatId };
+					if (!_ctx || !_ctx->ClientFormatDataRequest ||
+					    _ctx->ClientFormatDataRequest(_ctx, &request) != CHANNEL_RC_OK)
+						_file_offer.finish(nullptr, 0);
+				}
+			}
+			deferNativeOffer = _file_offer.waiting();
+			if (!deferNativeOffer)
+			{
+				mimes.swap(_current_mimetypes);
+				if (!mimes.empty())
+				{
+					_cache_data.clear();
+					descriptors = _file_offer.data();
+				}
+			}
+		}
+		if (deferNativeOffer)
+		{
+			// Old lazy file items must not start reading the new remote clipboard.
+			cliprdr_file_context_invalidate_native_offer();
+			return true;
 		}
 		if (mimes.empty())
 			return true;
@@ -352,11 +387,20 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		for (const auto& m : mimes)
 			cmimes.push_back(m.c_str());
 
-		/* Server files need native clipboard items on some platforms (macOS), which only the
-		 * file context can offer. It requests the data with ClipDataCb like SDL does. */
-		if (cliprdr_file_context_set_local_clipboard_data(_file, sdlClip::ClipDataCb, this,
-		                                                  cmimes.data(), cmimes.size()))
-			return true;
+		if (cliprdr_file_context_uses_native_pasteboard())
+		{
+			cliprdr_file_context_invalidate_native_offer();
+			if (!descriptors.empty() &&
+			    cliprdr_file_context_offer_native_files(_file, descriptors.data(), descriptors.size(),
+			                                            sdlClip::ClipDataCb, this, cmimes.data(),
+			                                            cmimes.size()))
+				return true;
+
+			/* No usable descriptors: never push a second synchronous URI-list request. */
+			cmimes.erase(std::remove_if(cmimes.begin(), cmimes.end(), [](const char* mime)
+			                            { return mime_is_file(mime); }),
+			             cmimes.end());
+		}
 
 		/* SDL copies the mime type strings */
 		return SDL_SetClipboardData(sdlClip::ClipDataCb, sdlClip::ClipCleanCb, this, cmimes.data(),
@@ -562,6 +606,11 @@ void sdlClip::clearServerFormats()
 		ClipboardLockGuard systemlock(_system);
 		std::scoped_lock lock(_lock);
 		_serverFormats.clear();
+		if (cliprdr_file_context_uses_native_pasteboard())
+		{
+			_file_offer.replace();
+			_current_mimetypes.clear();
+		}
 		_cache_data.clear();
 		/* The WinPR clipboard may still hold local data converted for an earlier server request.
 		 * ClipDataCb() would hand that out instead of requesting the new server data. */
@@ -708,6 +757,7 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 	BOOL text = FALSE;
 	BOOL image = FALSE;
 	BOOL file = FALSE;
+	UINT32 nativeFileId = 0;
 
 	if (!context || !context->custom)
 		return ERROR_INVALID_PARAMETER;
@@ -741,7 +791,10 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 			else if (strcmp(format->formatName, s_type_FileGroupDescriptorW) == 0)
 			{
 				file = TRUE;
-				text = TRUE;
+				if (cliprdr_file_context_uses_native_pasteboard())
+					nativeFileId = format->formatId;
+				else
+					text = TRUE;
 			}
 			else if (mime_is_image(format->formatName) || mime_is_bmp(format->formatName))
 			{
@@ -799,6 +852,8 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 		clipboard->_current_mimetypes.emplace_back(s_mime_gnome_copied_files);
 		clipboard->_current_mimetypes.emplace_back(s_mime_mate_copied_files);
 	}
+	if (nativeFileId)
+		clipboard->_file_offer.replace(nativeFileId);
 	clipboard->_current_mimetypes.emplace_back(clipboard->_mime_uuid.c_str());
 
 	auto& mime = clipboard->_current_mimetypes;
@@ -1126,6 +1181,25 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
 #endif
 	ClipboardLockGuard systemlock(clipboard->_system);
 	std::scoped_lock lock(clipboard->_lock);
+	if (clipboard->_file_offer.pending() || clipboard->_native_wait_for_late_response)
+	{
+		const bool success = (formatDataResponse->common.msgFlags & CB_RESPONSE_OK) &&
+		                     !(formatDataResponse->common.msgFlags & CB_RESPONSE_FAIL);
+		if (clipboard->_file_offer.pending())
+			clipboard->_file_offer.finish(success ? data : nullptr, size);
+		else
+			clipboard->_native_wait_for_late_response = false;
+
+		/* Publish on the SDL thread. If the clipboard changed mid-request, the
+		 * event will instead start the one next descriptor request, if any. */
+		SDL_Event ev = {};
+		ev.clipboard.type = SDL_EVENT_CLIPBOARD_UPDATE;
+		ev.clipboard.owner = true;
+		ev.clipboard.timestamp = SDL_GetTicksNS();
+		if (SDL_PushEvent(&ev) != 1)
+			WLog_Print(clipboard->_log, WLOG_WARN, "could not queue native clipboard offer");
+		return CHANNEL_RC_OK;
+	}
 	if (clipboard->_request_queue.empty())
 	{
 		/* The matching request already timed out (see the wait below) and was
@@ -1245,6 +1319,11 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 		if (!clip->_ctx)
 			return nullptr;
 
+		if (cliprdr_file_context_uses_native_pasteboard() &&
+		    (clip->_file_offer.waiting() || clip->_file_offer.pending() ||
+		     clip->_native_wait_for_late_response || mime_is_file(mime_type) || strcmp(mime_type, s_type_FileGroupDescriptorW) == 0))
+			return nullptr;
+
 		/* check if we already used this mime type */
 		auto cache = clip->_cache_data.find(mime_type);
 		if (cache != clip->_cache_data.end())
@@ -1307,7 +1386,17 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 			std::scoped_lock lock(clip->_lock);
 			clip->_reading_server = false;
 			if (!clip->_request_queue.empty())
+			{
 				clip->_request_queue.pop();
+				if (cliprdr_file_context_uses_native_pasteboard())
+				{
+					/* If a reply arrived as the wait expired, it already consumed
+					 * the wire slot. Otherwise its untagged reply must be drained. */
+					if (WaitForSingleObject(clip->_event, 0) != WAIT_OBJECT_0)
+						clip->_native_wait_for_late_response = true;
+					std::ignore = ResetEvent(clip->_event);
+				}
+			}
 
 			if (status == WAIT_TIMEOUT)
 				WLog_Print(clip->_log, WLOG_ERROR,

@@ -236,16 +236,21 @@ char *cliprdr_file_apple_new_download_dir(void)
 	}
 }
 
+void cliprdr_file_apple_invalidate(void)
+{
+	s_file_fkt = NULL;
+	s_file_userdata = NULL;
+	s_data_fkt = NULL;
+	s_data_userdata = NULL;
+	s_generation++;
+	s_providers = nil;
+}
+
 void cliprdr_file_apple_detach(void)
 {
 	@autoreleasepool
 	{
-		s_file_fkt = NULL;
-		s_file_userdata = NULL;
-		s_data_fkt = NULL;
-		s_data_userdata = NULL;
-		s_generation++;
-		s_providers = nil;
+		cliprdr_file_apple_invalidate();
 		[[NSFileManager defaultManager] removeItemAtPath:download_root() error:nil];
 	}
 }

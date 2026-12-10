@@ -34,6 +34,7 @@
 
 #include "sdl_types.hpp"
 #include "sdl_utils.hpp"
+#include "sdl_file_offer.hpp"
 
 /** @brief a clipboard format request */
 class ClipRequest
@@ -162,6 +163,10 @@ class sdlClip
 	CriticalSection _lock;
 
 	std::queue<ClipRequest> _request_queue;
+	/* All descriptor state and both request paths share _lock. A synchronous
+	 * timeout also occupies the wire slot until its untagged response arrives. */
+	SdlFileOffer _file_offer;
+	bool _native_wait_for_late_response = false;
 
 	struct cache_entry
 	{

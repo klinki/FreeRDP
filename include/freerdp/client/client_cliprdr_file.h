@@ -123,6 +123,20 @@ extern "C"
 	typedef const void* (*cliprdr_file_context_data_fkt)(void* userdata, const char* mime_type,
 	                                                     size_t* size);
 
+	/** Whether the build offers remote files via the native pasteboard. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL cliprdr_file_context_uses_native_pasteboard(void);
+
+	/** Invalidate an old native pasteboard offer, without deleting completed downloads.
+	 * Call on the same thread that publishes offers. No-op in other builds. */
+	FREERDP_API void cliprdr_file_context_invalidate_native_offer(void);
+
+	/** Publish previously received native file descriptors. No network request is made here. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL cliprdr_file_context_offer_native_files(
+	    CliprdrFileContext* file, const void* data, size_t size,
+	    cliprdr_file_context_data_fkt fkt, void* userdata, const char** mime_types, size_t count);
+
 	/** \brief offers the server clipboard on the local clipboard, where only the file context
 	 * can offer files there
 	 *

@@ -240,6 +240,12 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   add_test(NAME TestSDLRenderMetrics COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLRenderMetrics)
   set_property(TARGET TestSDLRenderMetrics PROPERTY FOLDER "FreeRDP/Client/Test")
 
+  add_executable(TestSDLFileOffer test/TestSDLFileOffer.cpp)
+  set_target_properties(TestSDLFileOffer PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                        "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLFileOffer COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLFileOffer)
+  set_property(TARGET TestSDLFileOffer PROPERTY FOLDER "FreeRDP/Client/Test")
+
   add_executable(TestSDLUpdateQueue test/TestSDLUpdateQueue.cpp)
   if(WITH_SDL_LINK_SHARED)
     target_link_libraries(TestSDLUpdateQueue PRIVATE SDL3::SDL3 Threads::Threads)
