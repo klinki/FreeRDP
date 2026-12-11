@@ -270,8 +270,9 @@ SDL event thread. Only after the channel response arrives does it publish
 native file URLs. A failed descriptor response is not retried through the
 URI-list aliases. Clipboard format-data replies are untagged: a superseded
 request keeps the wire slot until its reply is drained, and new offers never
-reuse its data. If a peer never replies, the native path can recover on
-reconnect; the window does not wait on that request. Existing native file bytes
+reuse its data. A reply that has not arrived 30 seconds after its request timed
+out no longer holds the slot, so a peer that never replies cannot disable the
+clipboard for the rest of the session. The window never waits on that request. Existing native file bytes
 on Finder paste still use the synchronous provider, so this is not yet a full
 large-file paste fix.
 

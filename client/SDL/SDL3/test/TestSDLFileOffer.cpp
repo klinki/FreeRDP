@@ -62,5 +62,27 @@ int main()
 	offer.finish(first, 16 * 1024 * 1024 + 1);
 	check(!offer.waiting());
 	check(offer.data().empty());
+
+	// A timed-out reply occupies the slot, but only for a limited time.
+	using Clock = SdlFileOffer::Clock;
+	const auto t0 = Clock::time_point{} + std::chrono::hours(1);
+	offer.expectLateReply(t0);
+	check(offer.lateReplyOutstanding(t0 + std::chrono::seconds(1)));
+	check(offer.lateReplyRemaining(t0 + std::chrono::seconds(10)) ==
+	      SdlFileOffer::lateReplyLimit - std::chrono::seconds(10));
+	check(!offer.lateReplyOutstanding(t0 + SdlFileOffer::lateReplyLimit));
+	check(offer.lateReplyRemaining(t0 + SdlFileOffer::lateReplyLimit) == Clock::duration::zero());
+
+	// A reply that arrives in time frees the slot at once.
+	offer.expectLateReply(t0);
+	offer.lateReplyArrived();
+	check(!offer.lateReplyOutstanding(t0));
+
+	// Disconnect forgets an outstanding reply, and each offer has a new generation.
+	offer.expectLateReply(t0);
+	const auto generation = offer.generation();
+	offer.disconnect();
+	check(!offer.lateReplyOutstanding(t0));
+	check(offer.generation() != generation);
 	return EXIT_SUCCESS;
 }

@@ -164,9 +164,9 @@ class sdlClip
 
 	std::queue<ClipRequest> _request_queue;
 	/* All descriptor state and both request paths share _lock. A synchronous
-	 * timeout also occupies the wire slot until its untagged response arrives. */
+	 * timeout also occupies the wire slot until its untagged response arrives
+	 * or SdlFileOffer::lateReplyLimit passes. */
 	SdlFileOffer _file_offer;
-	bool _native_wait_for_late_response = false;
 
 	struct cache_entry
 	{

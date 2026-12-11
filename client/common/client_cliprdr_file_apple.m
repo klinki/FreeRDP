@@ -111,7 +111,7 @@ static unsigned s_download_serial = 0;
 
 	if ([type isEqualToString:NSPasteboardTypeString])
 	{
-		/* Applications that paste text get the text of the copy, e.g. the paths */
+		/* Text offered alongside the files, if the server offered any */
 		NSString *text = [[NSString alloc] initWithBytes:data
 		                                          length:size
 		                                        encoding:NSUTF8StringEncoding];
@@ -242,8 +242,10 @@ void cliprdr_file_apple_invalidate(void)
 	s_file_userdata = NULL;
 	s_data_fkt = NULL;
 	s_data_userdata = NULL;
+	/* The old items stay on the pasteboard until the next offer replaces them, and
+	 * NSPasteboardItem does not keep its data provider alive. Keep the providers: the
+	 * generation check makes them answer nothing. */
 	s_generation++;
-	s_providers = nil;
 }
 
 void cliprdr_file_apple_detach(void)

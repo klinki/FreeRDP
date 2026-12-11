@@ -57,6 +57,25 @@ static const char* first_announcement[] = {
 	"sdl-clipboard-monitor-ready-4b8c7d9b-6d5c-4dcc-add1-21573ca564b0"
 };
 
+/* handleEvent() publishes pending server data on the SDL thread. Set every field: an
+ * initializer list only initializes the union's first member (type). */
+[[nodiscard]] static bool pushNativeOfferUpdate()
+{
+	SDL_Event ev = {};
+	ev.clipboard.type = SDL_EVENT_CLIPBOARD_UPDATE;
+	ev.clipboard.owner = true;
+	ev.clipboard.timestamp = SDL_GetTicksNS();
+	ev.clipboard.num_mime_types = 0;
+	ev.clipboard.mime_types = nullptr;
+	return SDL_PushEvent(&ev) == 1;
+}
+
+static Uint32 SDLCALL retryNativeOffer(void*, SDL_TimerID, Uint32)
+{
+	std::ignore = pushNativeOfferUpdate();
+	return 0;
+}
+
 [[nodiscard]] static const std::vector<const char*>& s_mime_text()
 {
 	static std::vector<const char*> values;
@@ -296,7 +315,6 @@ bool sdlClip::uninit(CliprdrClientContext* clip)
 		_request_queue = {};
 		_current_mimetypes.clear();
 		_file_offer.disconnect();
-		_native_wait_for_late_response = false;
 		std::ignore = ResetEvent(_event);
 	}
 	return true;
@@ -347,10 +365,15 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		std::vector<std::string> mimes;
 		std::vector<std::uint8_t> descriptors;
 		bool deferNativeOffer = false;
+		SdlFileOffer::Clock::duration retryAfter{};
 		{
 			ClipboardLockGuard systemlock(_system);
 			std::scoped_lock lock(_lock);
-			if (_file_offer.waiting() && !_native_wait_for_late_response && _request_queue.empty())
+			const auto now = SdlFileOffer::Clock::now();
+			const bool lateReply = _file_offer.lateReplyOutstanding(now);
+			if (_file_offer.waiting() && lateReply)
+				retryAfter = _file_offer.lateReplyRemaining(now);
+			if (_file_offer.waiting() && !lateReply && _request_queue.empty())
 			{
 				const auto formatId = _file_offer.start();
 				if (formatId)
@@ -377,6 +400,16 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		{
 			// Old lazy file items must not start reading the new remote clipboard.
 			cliprdr_file_context_invalidate_native_offer();
+			// A reply that never arrives stops blocking the slot after a limit. Nothing
+			// else would wake this offer then, so check again once the limit has passed.
+			if (retryAfter > SdlFileOffer::Clock::duration::zero())
+			{
+				const auto ms =
+				    std::chrono::duration_cast<std::chrono::milliseconds>(retryAfter).count() + 1;
+				if (SDL_AddTimer(static_cast<Uint32>(ms), retryNativeOffer, nullptr) ==
+				    0)
+					WLog_Print(_log, WLOG_WARN, "could not schedule native clipboard offer");
+			}
 			return true;
 		}
 		if (mimes.empty())
@@ -1181,22 +1214,19 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
 #endif
 	ClipboardLockGuard systemlock(clipboard->_system);
 	std::scoped_lock lock(clipboard->_lock);
-	if (clipboard->_file_offer.pending() || clipboard->_native_wait_for_late_response)
+	if (clipboard->_file_offer.pending() ||
+	    clipboard->_file_offer.lateReplyOutstanding(SdlFileOffer::Clock::now()))
 	{
 		const bool success = (formatDataResponse->common.msgFlags & CB_RESPONSE_OK) &&
 		                     !(formatDataResponse->common.msgFlags & CB_RESPONSE_FAIL);
 		if (clipboard->_file_offer.pending())
 			clipboard->_file_offer.finish(success ? data : nullptr, size);
 		else
-			clipboard->_native_wait_for_late_response = false;
+			clipboard->_file_offer.lateReplyArrived();
 
 		/* Publish on the SDL thread. If the clipboard changed mid-request, the
 		 * event will instead start the one next descriptor request, if any. */
-		SDL_Event ev = {};
-		ev.clipboard.type = SDL_EVENT_CLIPBOARD_UPDATE;
-		ev.clipboard.owner = true;
-		ev.clipboard.timestamp = SDL_GetTicksNS();
-		if (SDL_PushEvent(&ev) != 1)
+		if (!pushNativeOfferUpdate())
 			WLog_Print(clipboard->_log, WLOG_WARN, "could not queue native clipboard offer");
 		return CHANNEL_RC_OK;
 	}
@@ -1319,9 +1349,12 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 		if (!clip->_ctx)
 			return nullptr;
 
+		/* Native builds publish files through the file context only. While an untagged
+		 * reply is outstanding, a new request would receive that reply instead. */
 		if (cliprdr_file_context_uses_native_pasteboard() &&
 		    (clip->_file_offer.waiting() || clip->_file_offer.pending() ||
-		     clip->_native_wait_for_late_response || mime_is_file(mime_type) || strcmp(mime_type, s_type_FileGroupDescriptorW) == 0))
+		     clip->_file_offer.lateReplyOutstanding(SdlFileOffer::Clock::now()) ||
+		     mime_is_file(mime_type) || (strcmp(mime_type, s_type_FileGroupDescriptorW) == 0)))
 			return nullptr;
 
 		/* check if we already used this mime type */
@@ -1393,14 +1426,14 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 					/* If a reply arrived as the wait expired, it already consumed
 					 * the wire slot. Otherwise its untagged reply must be drained. */
 					if (WaitForSingleObject(clip->_event, 0) != WAIT_OBJECT_0)
-						clip->_native_wait_for_late_response = true;
+						clip->_file_offer.expectLateReply(SdlFileOffer::Clock::now());
 					std::ignore = ResetEvent(clip->_event);
 				}
 			}
 
 			if (status == WAIT_TIMEOUT)
 				WLog_Print(clip->_log, WLOG_ERROR,
-				           "no reply in 10 seconds, returning empty content");
+				           "no reply in %" PRIu32 " ms, returning empty content", timeout);
 
 			return nullptr;
 		}
