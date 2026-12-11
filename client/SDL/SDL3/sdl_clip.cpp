@@ -251,6 +251,8 @@ namespace
 {
 	/* The first range of an online-only file can take long while Windows downloads it. */
 	constexpr UINT32 receiveTimeoutMs = 120000;
+	constexpr size_t refusedReadRetries = 3;
+	constexpr DWORD refusedReadDelayMs = 500;
 
 	void reportTransfer(const std::string& requestId, const SdlClipProgress& progress)
 	{
@@ -307,8 +309,24 @@ namespace
 			return !_lock && (_generation != _offer);
 		}
 
+		/* Windows can refuse the first reads under a new lock while it still serves a read
+		 * abandoned by a cancelled receive, so a refused read is retried before it fails. */
 		Status request(std::uint32_t listIndex, UINT32 flags, std::uint64_t offset,
 		               std::uint32_t length, std::vector<std::uint8_t>& data)
+		{
+			auto status = requestOnce(listIndex, flags, offset, length, data);
+			for (size_t retry = 0; (status == Status::Failed) && (retry < refusedReadRetries);
+			     retry++)
+			{
+				/* Cancel and disconnect set _wake; requestOnce then reports them. */
+				std::ignore = WaitForSingleObject(_wake, refusedReadDelayMs);
+				status = requestOnce(listIndex, flags, offset, length, data);
+			}
+			return status;
+		}
+
+		Status requestOnce(std::uint32_t listIndex, UINT32 flags, std::uint64_t offset,
+		                   std::uint32_t length, std::vector<std::uint8_t>& data)
 		{
 			if (_disconnected)
 				return Status::Disconnected;

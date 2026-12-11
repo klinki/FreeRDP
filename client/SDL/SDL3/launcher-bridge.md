@@ -321,8 +321,10 @@ malformed clipboard commands are ignored and never end the session.
 A worker thread owned by the clipboard channel copies a snapshot of the offer's
 file list. On macOS the client advertises `CB_CAN_LOCK_CLIPDATA`, and when the
 server supports it too, the worker locks the remote clipboard data, so a later
-Windows copy does not interrupt the receive. Without a lock, a refused read
-after the remote clipboard changed fails the receive with `sourceChanged`. Each
+Windows copy does not interrupt the receive. A refused read is retried three
+times, half a second apart, because Windows can refuse the first reads under a
+new lock right after a cancelled receive. Without a lock, a refused read after
+the remote clipboard changed fails the receive with `sourceChanged`. Each
 file range waits up to 120 seconds, which leaves time for an online-only file to
 download on the server. The worker never follows symbolic links or overwrites:
 top-level names that already exist get a Finder-style suffix (`Report 2.pdf`).
