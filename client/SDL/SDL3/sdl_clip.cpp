@@ -33,6 +33,10 @@
 #include <string_view>
 #include "sdl_clip.hpp"
 #include "sdl_context.hpp"
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+#include <thread>
+#include "sdl_launcher.hpp"
+#endif
 
 #if defined(__EMSCRIPTEN__)
 #include <mutex>
@@ -242,6 +246,268 @@ static bool operator==(const CLIPRDR_FORMAT& lhs, const CLIPRDR_FORMAT& rhs)
 	return (lhs.formatId == rhs.formatId);
 }
 
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+namespace
+{
+	/* The first range of an online-only file can take long while Windows downloads it. */
+	constexpr UINT32 receiveTimeoutMs = 120000;
+
+	void reportTransfer(const std::string& requestId, const SdlClipProgress& progress)
+	{
+		if (auto bridge = SdlLauncher::active())
+			std::ignore = bridge->sendClipboardTransfer(requestId, progress);
+	}
+
+	void reportFailure(const std::string& requestId, SdlClipFailure failure)
+	{
+		SdlClipProgress progress;
+		progress.sequence = 1;
+		progress.phase = SdlClipPhase::Failed;
+		progress.failure = failure;
+		reportTransfer(requestId, progress);
+	}
+
+	/* FILECONTENTS requests for the receive worker. */
+	class CliprdrClipSource : public SdlClipSource
+	{
+	  public:
+		CliprdrClipSource(CliprdrFileContext* file, HANDLE wake, const std::atomic<bool>& cancelled,
+		                  const std::atomic<bool>& disconnected,
+		                  const std::atomic<std::uint64_t>& generation, std::uint64_t offer,
+		                  std::optional<UINT32> lock)
+		    : _file(file), _wake(wake), _cancelled(cancelled), _disconnected(disconnected),
+		      _generation(generation), _offer(offer), _lock(lock)
+		{
+		}
+
+		Status size(std::uint32_t listIndex, std::uint64_t& size) override
+		{
+			std::vector<std::uint8_t> data;
+			const auto status = request(listIndex, FILECONTENTS_SIZE, 0, sizeof(UINT64), data);
+			if (status != Status::Ok)
+				return status;
+			if (data.size() < sizeof(UINT64))
+				return Status::Failed;
+			UINT64 value = 0;
+			memcpy(&value, data.data(), sizeof(value));
+			size = value;
+			return Status::Ok;
+		}
+
+		Status read(std::uint32_t listIndex, std::uint64_t offset, std::uint32_t length,
+		            std::vector<std::uint8_t>& data) override
+		{
+			return request(listIndex, FILECONTENTS_RANGE, offset, length, data);
+		}
+
+	  private:
+		[[nodiscard]] bool changed() const
+		{
+			/* Locked file data survives a clipboard change on the server. */
+			return !_lock && (_generation != _offer);
+		}
+
+		Status request(std::uint32_t listIndex, UINT32 flags, std::uint64_t offset,
+		               std::uint32_t length, std::vector<std::uint8_t>& data)
+		{
+			if (_disconnected)
+				return Status::Disconnected;
+			if (_cancelled)
+				return Status::Cancelled;
+			if (changed())
+				return Status::Changed;
+
+			BYTE* bytes = nullptr;
+			UINT32 size = 0;
+			const UINT32* clipDataId = _lock ? &*_lock : nullptr;
+			const auto rc =
+			    cliprdr_file_context_request_contents(_file, listIndex, flags, offset, length,
+			                                          clipDataId, _wake, receiveTimeoutMs, &bytes,
+			                                          &size);
+			std::unique_ptr<BYTE, decltype(&free)> owned(bytes, free);
+			if (_disconnected)
+				return Status::Disconnected;
+			switch (rc)
+			{
+				case CHANNEL_RC_OK:
+					data.assign(bytes, bytes + size);
+					return Status::Ok;
+				case ERROR_CANCELLED:
+					return _cancelled ? Status::Cancelled : Status::Disconnected;
+				case ERROR_TIMEOUT:
+					return Status::TimedOut;
+				case ERROR_NOT_CONNECTED:
+					return Status::Disconnected;
+				default:
+					return changed() ? Status::Changed : Status::Failed;
+			}
+		}
+
+		CliprdrFileContext* _file;
+		HANDLE _wake;
+		const std::atomic<bool>& _cancelled;
+		const std::atomic<bool>& _disconnected;
+		const std::atomic<std::uint64_t>& _generation;
+		std::uint64_t _offer;
+		std::optional<UINT32> _lock;
+	};
+} // namespace
+
+/* Runs one launcher-requested receive at a time on its own thread. */
+class SdlClipReceiver : public SdlClipboardTransferHandler
+{
+  public:
+	explicit SdlClipReceiver(sdlClip& clip)
+	    : _clip(clip), _wake(CreateEventA(nullptr, TRUE, FALSE, nullptr))
+	{
+	}
+
+	~SdlClipReceiver() override
+	{
+		stop();
+		if (_wake)
+			std::ignore = CloseHandle(_wake);
+	}
+
+	SdlClipReceiver(const SdlClipReceiver&) = delete;
+	SdlClipReceiver& operator=(const SdlClipReceiver&) = delete;
+
+	void receiveClipboardFiles(const std::string& requestId, const std::string& destination,
+	                           uint64_t offer) override
+	{
+		std::lock_guard lock(_mutex);
+		if (_running)
+		{
+			reportFailure(requestId, SdlClipFailure::Busy);
+			return;
+		}
+		if (_thread.joinable())
+			_thread.join();
+
+		std::optional<SdlClipFileList> list;
+		CliprdrFileContext* file = nullptr;
+		{
+			std::scoped_lock clipLock(_clip._lock);
+			if (_clip._ctx && _clip._offer_list && (_clip._offer_generation == offer))
+				list = _clip._offer_list;
+			file = _clip._file;
+		}
+		if (!list || !file || !_wake)
+		{
+			reportFailure(requestId, SdlClipFailure::SourceChanged);
+			return;
+		}
+
+		_requestId = requestId;
+		_cancelled = false;
+		_disconnected = false;
+		_running = true;
+		std::ignore = ResetEvent(_wake);
+		_thread = std::thread([this, file, offer, destination, requestId,
+		                       files = std::move(*list)]() mutable
+		                      { run(file, offer, destination, std::move(files), requestId); });
+	}
+
+	void cancelClipboardFiles(const std::string& requestId) override
+	{
+		std::lock_guard lock(_mutex);
+		if (!_running || (requestId != _requestId))
+			return;
+		_cancelled = true;
+		std::ignore = SetEvent(_wake);
+	}
+
+	/* Ends a running receive as disconnected and waits for it. Call before the channel
+	 * context goes away, without holding sdlClip::_lock. */
+	void stop()
+	{
+		std::thread thread;
+		{
+			std::lock_guard lock(_mutex);
+			if (_running)
+			{
+				_disconnected = true;
+				std::ignore = SetEvent(_wake);
+			}
+			thread = std::move(_thread);
+		}
+		if (thread.joinable())
+			thread.join();
+	}
+
+  private:
+	void run(CliprdrFileContext* file, std::uint64_t offer, const std::string& destination,
+	         SdlClipFileList list, const std::string& requestId)
+	{
+		std::optional<UINT32> lock;
+		UINT32 clipDataId = 0;
+		if (cliprdr_file_context_lock_remote_data(file, &clipDataId))
+			lock = clipDataId;
+
+		/* A lock applies to whatever the server holds when it arrives, so the remote
+		 * clipboard must still be the offer that was requested. */
+		if (_clip._offer_generation != offer)
+			reportFailure(requestId, SdlClipFailure::SourceChanged);
+		else
+		{
+			CliprdrClipSource source(file, _wake, _cancelled, _disconnected,
+			                         _clip._offer_generation, offer, lock);
+			SdlClipTransfer transfer(
+			    std::move(list), SdlClipTransfer::openDestination(destination), source,
+			    [&requestId](const SdlClipProgress& progress)
+			    { reportTransfer(requestId, progress); },
+			    _cancelled);
+			const auto result = transfer.run();
+			WLog_Print(_clip._log, WLOG_INFO, "clipboard receive ended: %s %s",
+			           sdlClipPhaseName(result.phase),
+			           result.phase == SdlClipPhase::Failed ? sdlClipFailureName(result.failure)
+			                                                : "");
+		}
+
+		if (lock && !_disconnected)
+			cliprdr_file_context_unlock_remote_data(file, *lock);
+
+		std::lock_guard guard(_mutex);
+		_running = false;
+	}
+
+	sdlClip& _clip;
+	HANDLE _wake;
+	std::mutex _mutex;
+	std::thread _thread;
+	std::string _requestId;
+	bool _running = false;
+	std::atomic<bool> _cancelled{ false };
+	std::atomic<bool> _disconnected{ false };
+};
+
+void sdlClip::withdrawOffer()
+{
+	_offer_list.reset();
+	if (_announced_offer == 0)
+		return;
+	_announced_offer = 0;
+	if (auto bridge = SdlLauncher::active(); bridge && bridge->clipboardTransfersEnabled())
+		std::ignore = bridge->sendClipboardFiles(0, nullptr, false);
+}
+
+void sdlClip::publishOffer(const SdlClipFileList* list, bool inFinder, std::uint64_t generation)
+{
+	std::scoped_lock lock(_lock);
+	if (_file_offer.generation() != generation)
+		return; /* superseded by a newer remote clipboard */
+	if (!list)
+	{
+		withdrawOffer();
+		return;
+	}
+	_offer_list = *list;
+	_announced_offer = generation;
+	if (auto bridge = SdlLauncher::active(); bridge && bridge->clipboardTransfersEnabled())
+		std::ignore = bridge->sendClipboardFiles(generation, list, inFinder);
+}
+#endif
+
 sdlClip::sdlClip(SdlContext* sdl)
     : _sdl(sdl), _file(cliprdr_file_context_new(this)), _log(WLog_Get(TAG)),
       _system(ClipboardCreate()), _event(CreateEventA(nullptr, TRUE, FALSE, nullptr)),
@@ -254,6 +520,9 @@ sdlClip::sdlClip(SdlContext* sdl)
 	_mime_uuid = ss.str();
 
 	std::ignore = cliprdr_file_context_set_locally_available(_file, TRUE);
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+	_receiver = std::make_unique<SdlClipReceiver>(*this);
+#endif
 }
 
 sdlClip::~sdlClip()
@@ -265,6 +534,11 @@ sdlClip::~sdlClip()
 			s_web_clip = nullptr;
 	}
 #endif
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+	if (auto bridge = SdlLauncher::active())
+		bridge->setClipboardHandler(nullptr);
+	_receiver.reset();
+#endif
 	cliprdr_file_context_free(_file);
 	ClipboardDestroy(_system);
 	std::ignore = CloseHandle(_event);
@@ -273,6 +547,11 @@ sdlClip::~sdlClip()
 bool sdlClip::init(CliprdrClientContext* clip)
 {
 	WINPR_ASSERT(clip);
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+	/* Not under _lock: the bridge calls the receiver with its handler lock held. */
+	if (auto bridge = SdlLauncher::active())
+		bridge->setClipboardHandler(_receiver.get());
+#endif
 	ClipboardLockGuard systemlock(_system);
 	std::scoped_lock lock(_lock);
 	_ctx = clip;
@@ -303,8 +582,18 @@ bool sdlClip::uninit(CliprdrClientContext* clip)
 			s_web_clip = nullptr;
 	}
 #endif
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+	/* The receive worker uses the channel context; end it first, outside _lock. */
+	if (auto bridge = SdlLauncher::active())
+		bridge->setClipboardHandler(nullptr);
+	_receiver->stop();
+#endif
 	ClipboardLockGuard systemlock(_system);
 	std::scoped_lock lock(_lock);
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+	withdrawOffer();
+	_offer_generation = 0;
+#endif
 	if (!cliprdr_file_context_uninit(_file, _ctx))
 		return false;
 	_ctx = nullptr;
@@ -365,6 +654,7 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		std::vector<std::string> mimes;
 		std::vector<std::uint8_t> descriptors;
 		bool deferNativeOffer = false;
+		std::uint64_t offerGeneration = 0;
 		SdlFileOffer::Clock::duration retryAfter{};
 		{
 			ClipboardLockGuard systemlock(_system);
@@ -386,6 +676,7 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 				}
 			}
 			deferNativeOffer = _file_offer.waiting();
+			offerGeneration = _file_offer.generation();
 			if (!deferNativeOffer)
 			{
 				mimes.swap(_current_mimetypes);
@@ -423,13 +714,32 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		if (cliprdr_file_context_uses_native_pasteboard())
 		{
 			cliprdr_file_context_invalidate_native_offer();
-			if (!descriptors.empty() &&
+			/* Finder reads pasteboard files synchronously, which blocks this window for the
+			 * whole download. When the launcher can receive files itself, only small offers
+			 * go to the pasteboard; it offers larger ones to the user instead. */
+			bool finder = true;
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+			SdlClipFileList list;
+			const bool haveList =
+			    !descriptors.empty() &&
+			    SdlClipFileList::parse(descriptors.data(), descriptors.size(), list);
+			if (auto bridge = SdlLauncher::active(); bridge && bridge->clipboardTransfersEnabled())
+				finder = haveList && list.smallEnoughForFinder();
+#endif
+			const bool offered =
+			    finder && !descriptors.empty() &&
 			    cliprdr_file_context_offer_native_files(_file, descriptors.data(), descriptors.size(),
 			                                            sdlClip::ClipDataCb, this, cmimes.data(),
-			                                            cmimes.size()))
+			                                            cmimes.size());
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+			publishOffer(haveList ? &list : nullptr, offered, offerGeneration);
+#else
+			WINPR_UNUSED(offerGeneration);
+#endif
+			if (offered)
 				return true;
 
-			/* No usable descriptors: never push a second synchronous URI-list request. */
+			/* Files not on the pasteboard: never push a synchronous URI-list request. */
 			cmimes.erase(std::remove_if(cmimes.begin(), cmimes.end(), [](const char* mime)
 			                            { return mime_is_file(mime); }),
 			             cmimes.end());
@@ -643,6 +953,10 @@ void sdlClip::clearServerFormats()
 		{
 			_file_offer.replace();
 			_current_mimetypes.clear();
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+			_offer_generation = _file_offer.generation();
+			withdrawOffer();
+#endif
 		}
 		_cache_data.clear();
 		/* The WinPR clipboard may still hold local data converted for an earlier server request.
@@ -886,7 +1200,12 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 		clipboard->_current_mimetypes.emplace_back(s_mime_mate_copied_files);
 	}
 	if (nativeFileId)
+	{
 		clipboard->_file_offer.replace(nativeFileId);
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+		clipboard->_offer_generation = clipboard->_file_offer.generation();
+#endif
+	}
 	clipboard->_current_mimetypes.emplace_back(clipboard->_mime_uuid.c_str());
 
 	auto& mime = clipboard->_current_mimetypes;

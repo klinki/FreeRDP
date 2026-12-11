@@ -1,0 +1,295 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "../sdl_clip_transfer.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <winpr/string.h>
+
+static void check(bool result, const char* what, int line)
+{
+	if (!result)
+	{
+		(void)fprintf(stderr, "check failed at line %d: %s\n", line, what);
+		std::abort();
+	}
+}
+#define CHECK(x) check((x), #x, __LINE__)
+
+static FILEDESCRIPTORW descriptor(const char* name, bool directory,
+                                  std::optional<std::uint64_t> size = std::nullopt)
+{
+	FILEDESCRIPTORW d = {};
+	(void)ConvertUtf8ToWChar(name, d.cFileName, ARRAYSIZE(d.cFileName));
+	d.dwFlags = FD_ATTRIBUTES | FD_WRITESTIME;
+	d.dwFileAttributes = directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+	/* 2020-01-01T00:00:00Z */
+	const std::uint64_t time = 116444736000000000ull + 1577836800ull * 10000000ull;
+	d.ftLastWriteTime.dwLowDateTime = static_cast<DWORD>(time & 0xffffffff);
+	d.ftLastWriteTime.dwHighDateTime = static_cast<DWORD>(time >> 32);
+	if (size)
+	{
+		d.dwFlags |= FD_FILESIZE;
+		d.nFileSizeLow = static_cast<DWORD>(*size & 0xffffffff);
+		d.nFileSizeHigh = static_cast<DWORD>(*size >> 32);
+	}
+	return d;
+}
+
+class FakeSource : public SdlClipSource
+{
+  public:
+	std::map<std::uint32_t, std::string> contents;
+	std::map<std::uint32_t, Status> failRead;
+	std::atomic<bool>* cancelAfterFirstRead = nullptr;
+	unsigned sizeCalls = 0;
+	unsigned reads = 0;
+
+	Status size(std::uint32_t listIndex, std::uint64_t& size) override
+	{
+		sizeCalls++;
+		size = contents.at(listIndex).size();
+		return Status::Ok;
+	}
+
+	Status read(std::uint32_t listIndex, std::uint64_t offset, std::uint32_t length,
+	            std::vector<std::uint8_t>& data) override
+	{
+		if (cancelAfterFirstRead && reads == 1)
+		{
+			*cancelAfterFirstRead = true;
+			return Status::Cancelled;
+		}
+		reads++;
+		if (const auto fail = failRead.find(listIndex); fail != failRead.end())
+			return fail->second;
+		const auto& content = contents.at(listIndex);
+		const auto end = std::min<std::uint64_t>(content.size(), offset + length);
+		data.assign(content.begin() + static_cast<std::ptrdiff_t>(offset),
+		            content.begin() + static_cast<std::ptrdiff_t>(end));
+		return Status::Ok;
+	}
+};
+
+static std::string makeTemporaryDirectory()
+{
+	char path[] = "/tmp/TestSDLClipTransfer.XXXXXX";
+	CHECK(mkdtemp(path) != nullptr);
+	char resolved[PATH_MAX] = {};
+	CHECK(realpath(path, resolved) != nullptr); /* /tmp is a symbolic link */
+	return resolved;
+}
+
+static std::string readFile(const std::string& path)
+{
+	std::ifstream in(path, std::ios::binary);
+	std::stringstream s;
+	s << in.rdbuf();
+	return s.str();
+}
+
+static bool exists(const std::string& path)
+{
+	struct stat st = {};
+	return lstat(path.c_str(), &st) == 0;
+}
+
+static bool hasTemporaryFiles(const std::string& directory)
+{
+	DIR* dir = opendir(directory.c_str());
+	CHECK(dir != nullptr);
+	bool found = false;
+	while (auto entry = readdir(dir))
+	{
+		const std::string name = entry->d_name;
+		if (name == "." || name == "..")
+			continue;
+		if (name.rfind(".sheltie-", 0) == 0)
+			found = true;
+		if (entry->d_type == DT_DIR && hasTemporaryFiles(directory + "/" + name))
+			found = true;
+	}
+	closedir(dir);
+	return found;
+}
+
+static void removeTree(const std::string& path)
+{
+	const std::string command = "/bin/rm -rf '" + path + "'";
+	CHECK(system(command.c_str()) == 0);
+}
+
+static void testFileList()
+{
+	const FILEDESCRIPTORW files[] = { descriptor("Photos", true),
+		                              descriptor("Photos\\a.jpg", false, 10),
+		                              descriptor("b.bin", false, 20) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+	CHECK(list.files.size() == 3);
+	CHECK(list.files[1].path == "Photos/a.jpg");
+	CHECK(list.files[0].directory);
+	CHECK(list.topLevelCount == 2);
+	CHECK(list.fileCount == 2);
+	CHECK(list.totalBytes == 30u);
+	CHECK(list.files[2].modified == 1577836800);
+	CHECK(list.smallEnoughForFinder());
+
+	const FILEDESCRIPTORW large[] = { descriptor("big.iso", false,
+		                                         SdlClipFileList::finderByteLimit + 1) };
+	CHECK(SdlClipFileList::fromDescriptors(large, ARRAYSIZE(large), list));
+	CHECK(!list.smallEnoughForFinder());
+
+	const FILEDESCRIPTORW unknown[] = { descriptor("stream.bin", false) };
+	CHECK(SdlClipFileList::fromDescriptors(unknown, ARRAYSIZE(unknown), list));
+	CHECK(!list.totalBytes);
+	CHECK(!list.smallEnoughForFinder());
+
+	for (const char* name : { "..\\evil", "a\\..\\b", "a\\\\b", "a/b", "a\x01" "b", "." })
+	{
+		const FILEDESCRIPTORW unsafe[] = { descriptor(name, false, 1) };
+		CHECK(!SdlClipFileList::fromDescriptors(unsafe, ARRAYSIZE(unsafe), list));
+	}
+}
+
+static void testTransfer()
+{
+	const auto root = makeTemporaryDirectory();
+	CHECK(mkdir((root + "/Photos").c_str(), 0700) == 0);
+	{
+		std::ofstream existing(root + "/b.bin");
+		existing << "keep";
+	}
+
+	const FILEDESCRIPTORW files[] = { descriptor("Photos", true),
+		                              descriptor("Photos\\Trip", true),
+		                              descriptor("Photos\\Trip\\a.jpg", false, 3),
+		                              descriptor("b.bin", false) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+
+	FakeSource source;
+	source.contents[2] = "abc";
+	source.contents[3] = std::string(2 * SdlClipTransfer::chunkSize + 17, 'x');
+
+	std::atomic<bool> cancelled{ false };
+	std::vector<SdlClipProgress> reports;
+	SdlClipTransfer transfer(list, SdlClipTransfer::openDestination(root), source,
+	                         [&](const SdlClipProgress& p) { reports.push_back(p); }, cancelled);
+	const auto result = transfer.run();
+
+	CHECK(result.phase == SdlClipPhase::Finished);
+	CHECK(source.sizeCalls == 1);
+	CHECK(result.totalBytes == 3 + source.contents[3].size());
+	CHECK(result.completedBytes == *result.totalBytes);
+	CHECK(result.fileCount == 2u);
+	CHECK(result.fileIndex == 2u);
+	CHECK(readFile(root + "/Photos 2/Trip/a.jpg") == "abc");
+	CHECK(readFile(root + "/b 2.bin") == source.contents[3]);
+	CHECK(readFile(root + "/b.bin") == "keep");
+	CHECK(!hasTemporaryFiles(root));
+
+	struct stat st = {};
+	CHECK(stat((root + "/b 2.bin").c_str(), &st) == 0);
+	CHECK(st.st_mtimespec.tv_sec == 1577836800);
+
+	CHECK(!reports.empty());
+	CHECK(reports.front().phase == SdlClipPhase::Preparing);
+	for (std::size_t x = 1; x < reports.size(); x++)
+	{
+		CHECK(reports[x].sequence > reports[x - 1].sequence);
+		CHECK(reports[x].completedBytes >= reports[x - 1].completedBytes);
+		CHECK(!reports[x - 1].terminal());
+	}
+	CHECK(reports.back().terminal());
+	removeTree(root);
+}
+
+static void testCancelAndFailure()
+{
+	const auto root = makeTemporaryDirectory();
+	const FILEDESCRIPTORW files[] = { descriptor("one.bin", false, 10),
+		                              descriptor("two.bin", false,
+		                                         3ull * SdlClipTransfer::chunkSize) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+
+	{
+		FakeSource source;
+		source.contents[0] = std::string(10, '1');
+		source.contents[1] = std::string(3 * SdlClipTransfer::chunkSize, '2');
+		std::atomic<bool> cancelled{ false };
+		source.cancelAfterFirstRead = &cancelled;
+		SdlClipTransfer transfer(list, SdlClipTransfer::openDestination(root), source, {},
+		                         cancelled);
+		const auto result = transfer.run();
+		CHECK(result.phase == SdlClipPhase::Cancelled);
+		CHECK(result.failure == SdlClipFailure::None);
+		CHECK(exists(root + "/one.bin"));  /* complete files are kept */
+		CHECK(!exists(root + "/two.bin")); /* the incomplete one is removed */
+		CHECK(!hasTemporaryFiles(root));
+	}
+	{
+		FakeSource source;
+		source.contents[0] = std::string(10, '1');
+		source.failRead[1] = SdlClipSource::Status::TimedOut;
+		std::atomic<bool> cancelled{ false };
+		SdlClipTransfer transfer(list, SdlClipTransfer::openDestination(root), source, {},
+		                         cancelled);
+		const auto result = transfer.run();
+		CHECK(result.phase == SdlClipPhase::Failed);
+		CHECK(result.failure == SdlClipFailure::TimedOut);
+		CHECK(exists(root + "/one 2.bin"));
+		CHECK(!exists(root + "/two.bin"));
+		CHECK(!hasTemporaryFiles(root));
+	}
+	{
+		FakeSource source;
+		source.failRead[0] = SdlClipSource::Status::Changed;
+		std::atomic<bool> cancelled{ false };
+		SdlClipTransfer transfer(list, SdlClipTransfer::openDestination(root), source, {},
+		                         cancelled);
+		CHECK(transfer.run().failure == SdlClipFailure::SourceChanged);
+	}
+	removeTree(root);
+}
+
+static void testDestination()
+{
+	const auto root = makeTemporaryDirectory();
+	CHECK(mkdir((root + "/real").c_str(), 0700) == 0);
+	CHECK(symlink((root + "/real").c_str(), (root + "/link").c_str()) == 0);
+
+	const int fd = SdlClipTransfer::openDestination(root + "/real");
+	CHECK(fd >= 0);
+	close(fd);
+	CHECK(SdlClipTransfer::openDestination(root + "/link") < 0);
+	CHECK(SdlClipTransfer::openDestination(root + "/link/") < 0);
+	CHECK(SdlClipTransfer::openDestination(root + "/real/../real") < 0);
+	CHECK(SdlClipTransfer::openDestination("relative/path") < 0);
+	CHECK(SdlClipTransfer::openDestination(root + "/missing") < 0);
+
+	SdlClipFileList list;
+	FakeSource source;
+	std::atomic<bool> cancelled{ false };
+	SdlClipTransfer transfer(list, -1, source, {}, cancelled);
+	CHECK(transfer.run().failure == SdlClipFailure::Destination);
+	removeTree(root);
+}
+
+int main()
+{
+	testFileList();
+	testTransfer();
+	testCancelAndFailure();
+	testDestination();
+	return EXIT_SUCCESS;
+}

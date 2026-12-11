@@ -36,6 +36,14 @@
 #include "sdl_utils.hpp"
 #include "sdl_file_offer.hpp"
 
+#include <memory>
+#include <optional>
+
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+#include "sdl_clip_transfer.hpp"
+class SdlClipReceiver;
+#endif
+
 /** @brief a clipboard format request */
 class ClipRequest
 {
@@ -167,6 +175,18 @@ class sdlClip
 	 * timeout also occupies the wire slot until its untagged response arrives
 	 * or SdlFileOffer::lateReplyLimit passes. */
 	SdlFileOffer _file_offer;
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+	friend class SdlClipReceiver;
+	/* Stores and announces the file list of a published offer, unless superseded. */
+	void publishOffer(const SdlClipFileList* list, bool inFinder, std::uint64_t generation);
+	void withdrawOffer(); /* caller holds _lock */
+	std::unique_ptr<SdlClipReceiver> _receiver;
+	/* guarded by _lock: the file list of the current remote offer, for receive requests */
+	std::optional<SdlClipFileList> _offer_list;
+	std::uint64_t _announced_offer = 0;
+	/* Changes with every remote clipboard change; read by the receive worker. */
+	std::atomic<std::uint64_t> _offer_generation{ 0 };
+#endif
 
 	struct cache_entry
 	{

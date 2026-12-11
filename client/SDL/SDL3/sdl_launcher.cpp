@@ -44,7 +44,8 @@ namespace
 	constexpr const char* bridgeCapabilities[] = {
 		"auth", "certificate", "focus", "retry", "display_uuid", "per_monitor_scaling",
 		"dynamic_resolution", "multimon", "close_confirmation", "session_thumbnail",
-		"dock_accessory", "primary_monitor", "reverse_mouse_wheel", "performance_monitoring", "performance_overlay_styles", "window_geometry", "screen_refresh", "screen_refresh_modes"
+		"dock_accessory", "primary_monitor", "reverse_mouse_wheel", "performance_monitoring", "performance_overlay_styles", "window_geometry", "screen_refresh", "screen_refresh_modes",
+		"clipboard_transfer_v1"
 	};
 	// The nonconnecting query and the live handshake must advertise the same features.
 	bool addCapabilities(WINPR_JSON* message)
@@ -484,6 +485,39 @@ bool SdlLauncher::receive(Json event)
 		_focus = true;
 		return true;
 	}
+	if (type == "clipboard_receive" || type == "clipboard_cancel")
+	{
+		// Malformed clipboard commands are ignored: they cannot alter the session.
+		const auto request = item(event.get(), "requestId");
+		const auto id = str(event.get(), "requestId");
+		if (!WINPR_JSON_IsString(request) || id.empty() || id.size() > 128)
+			return true;
+		std::lock_guard lock(_clipboardMutex);
+		if (type == "clipboard_cancel")
+		{
+			if (_clipboardHandler)
+				_clipboardHandler->cancelClipboardFiles(id);
+			return true;
+		}
+		const auto destination = item(event.get(), "clipboardDestination");
+		const auto offer = item(event.get(), "clipboardOffer");
+		const auto value = WINPR_JSON_GetNumberValue(offer);
+		if (!_clipboardTransfers || !_clipboardHandler || !_connected || _cancelled || _terminal ||
+		    !WINPR_JSON_IsString(destination) || !WINPR_JSON_IsNumber(offer) ||
+		    !std::isfinite(value) || value < 1 || value > 9007199254740991.0 ||
+		    std::floor(value) != value)
+		{
+			SdlClipProgress failed;
+			failed.sequence = 1;
+			failed.phase = SdlClipPhase::Failed;
+			failed.failure = SdlClipFailure::Unavailable;
+			std::ignore = sendClipboardTransfer(id, failed);
+			return true;
+		}
+		_clipboardHandler->receiveClipboardFiles(id, str(event.get(), "clipboardDestination"),
+		                                         static_cast<uint64_t>(value));
+		return true;
+	}
 	if (type == "close_response")
 	{
 		bool accepted = false;
@@ -539,6 +573,9 @@ bool SdlLauncher::receive(Json event)
 		const auto reverseWheel = item(event.get(), "reverseMouseWheel");
 		const auto remember = item(event.get(), "rememberWindowSize");
 		const auto windowSize = item(event.get(), "windowSize");
+		const auto clipboardTransfers = item(event.get(), "clipboardTransfers");
+		if (clipboardTransfers && !WINPR_JSON_IsBool(clipboardTransfers))
+			return false;
 		if ((confirm && !WINPR_JSON_IsBool(confirm)) ||
 		    (thumbnails && !WINPR_JSON_IsBool(thumbnails)) ||
 		    (reverseWheel && !WINPR_JSON_IsBool(reverseWheel)) ||
@@ -558,6 +595,7 @@ bool SdlLauncher::receive(Json event)
 		_thumbnailEnabled = WINPR_JSON_IsTrue(thumbnails);
 		_reverseMouseWheel = WINPR_JSON_IsTrue(reverseWheel);
 		_rememberWindowSize = WINPR_JSON_IsTrue(remember);
+		_clipboardTransfers = WINPR_JSON_IsTrue(clipboardTransfers);
 		_started = true;
 		_start = std::move(event);
 	}
@@ -574,6 +612,56 @@ bool SdlLauncher::receive(Json event)
 		return true; // Future/unknown commands cannot alter the current session.
 	_condition.notify_all();
 	return true;
+}
+void SdlLauncher::setClipboardHandler(SdlClipboardTransferHandler* handler)
+{
+	std::lock_guard lock(_clipboardMutex);
+	_clipboardHandler = handler;
+}
+bool SdlLauncher::sendClipboardFiles(uint64_t offer, const SdlClipFileList* list, bool inFinder)
+{
+	if (!_clipboardTransfers)
+		return false;
+	auto event = message("clipboard_files");
+	if (!event)
+		return false;
+	number(event.get(), "clipboardOffer", static_cast<double>(list ? offer : 0));
+	if (list)
+	{
+		number(event.get(), "clipboardItems", static_cast<double>(list->topLevelCount));
+		number(event.get(), "fileCount", static_cast<double>(list->fileCount));
+		if (list->totalBytes)
+			number(event.get(), "totalBytes", static_cast<double>(*list->totalBytes));
+		boolean(event.get(), "clipboardInFinder", inFinder);
+	}
+	return send(std::move(event));
+}
+bool SdlLauncher::sendClipboardTransfer(const std::string& requestId,
+                                        const SdlClipProgress& progress)
+{
+	auto event = message("clipboard_transfer");
+	if (!event)
+		return false;
+	text(event.get(), "requestId", requestId.c_str());
+	auto transfer = WINPR_JSON_AddObjectToObject(event.get(), "clipboardTransfer");
+	if (!transfer)
+		return false;
+	number(transfer, "sequence", static_cast<double>(progress.sequence));
+	text(transfer, "phase", sdlClipPhaseName(progress.phase));
+	number(transfer, "completedBytes", static_cast<double>(progress.completedBytes));
+	if (progress.totalBytes)
+		number(transfer, "totalBytes", static_cast<double>(*progress.totalBytes));
+	if (progress.fileCount)
+	{
+		number(transfer, "fileCount", static_cast<double>(*progress.fileCount));
+		if (progress.fileIndex)
+			number(transfer, "fileIndex", static_cast<double>(*progress.fileIndex));
+		if (progress.fileIndex && !progress.fileName.empty())
+			text(transfer, "fileName", progress.fileName.c_str());
+	}
+	if (progress.phase == SdlClipPhase::Failed)
+		text(transfer, "failure", sdlClipFailureName(progress.failure));
+	return send(std::move(event));
 }
 SdlLauncher::Json SdlLauncher::request(Json event, const char* responseType)
 {
