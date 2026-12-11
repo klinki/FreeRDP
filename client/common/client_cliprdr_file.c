@@ -1512,7 +1512,8 @@ static UINT apple_request_contents(CliprdrFileContext* file, UINT32 listIndex, U
 }
 
 static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listIndex, UINT32 flags,
-                                        UINT64 offset, UINT32 size, BYTE** pdata, UINT32* plen)
+                                        UINT64 offset, UINT32 size, const UINT32* clipDataId,
+                                        BYTE** pdata, UINT32* plen)
 {
 	WINPR_ASSERT(file);
 	CliprdrClientContext* cliprdr = file->context;
@@ -1520,8 +1521,8 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listInd
 		return FALSE;
 	const UINT32 timeout =
 	    freerdp_settings_get_uint32(cliprdr->rdpcontext->settings, FreeRDP_TcpAckTimeout);
-	return apple_request_contents(file, listIndex, flags, offset, size, nullptr, nullptr, timeout,
-	                              pdata, plen) == CHANNEL_RC_OK;
+	return apple_request_contents(file, listIndex, flags, offset, size, clipDataId, nullptr,
+	                              timeout, pdata, plen) == CHANNEL_RC_OK;
 }
 
 static UINT
@@ -1578,7 +1579,8 @@ cliprdr_file_context_apple_contents_response(CliprdrClientContext* cliprdr_conte
 }
 
 static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
-                                const FILEDESCRIPTORW* descriptor, const char* path)
+                                const FILEDESCRIPTORW* descriptor, const char* path,
+                                const UINT32* clipDataId)
 {
 	WINPR_ASSERT(file);
 	WINPR_ASSERT(descriptor);
@@ -1592,7 +1594,7 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
 		BYTE* data = nullptr;
 		UINT32 len = 0;
 		const BOOL rc = apple_request_file_contents(file, listIndex, FILECONTENTS_SIZE, 0,
-		                                            sizeof(UINT64), &data, &len);
+		                                            sizeof(UINT64), clipDataId, &data, &len);
 		if (rc && (len >= sizeof(UINT64)))
 			memcpy(&size, data, sizeof(size));
 		free(data);
@@ -1612,7 +1614,7 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
 		BYTE* data = nullptr;
 		UINT32 len = 0;
 		if (!apple_request_file_contents(file, listIndex, FILECONTENTS_RANGE, offset, requested,
-		                                 &data, &len) ||
+		                                 clipDataId, &data, &len) ||
 		    (len == 0) || (fwrite(data, 1, len, fp) != len))
 		{
 			free(data);
@@ -1631,7 +1633,8 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
 }
 
 /* Download the file, or the directory with everything below it */
-static BOOL apple_download_entry(CliprdrFileContext* file, UINT32 listIndex, const char* name)
+static BOOL apple_download_entry(CliprdrFileContext* file, UINT32 listIndex, const char* name,
+                                 const UINT32* clipDataId)
 {
 	WINPR_ASSERT(file);
 	WINPR_ASSERT(name);
@@ -1662,7 +1665,7 @@ static BOOL apple_download_entry(CliprdrFileContext* file, UINT32 listIndex, con
 		*slash = '/';
 		if (parent)
 		{
-			rc = apple_download_file(file, listIndex, descriptor, path);
+			rc = apple_download_file(file, listIndex, descriptor, path, clipDataId);
 			if (!rc)
 				WLog_Print(file->log, WLOG_ERROR, "failed to download %s", name);
 		}
@@ -1688,6 +1691,12 @@ static char* apple_provide_file(void* userdata, size_t index)
 		return nullptr;
 	const size_t toplen = strlen(top);
 
+	/* When both sides support locking, Windows refuses file contents requests without a
+	 * lock, and the lock keeps the files readable if the Windows clipboard changes. */
+	UINT32 lockId = 0;
+	const BOOL locked = cliprdr_file_context_lock_remote_data(file, &lockId);
+	const UINT32* clipDataId = locked ? &lockId : nullptr;
+
 	char* result = nullptr;
 	for (UINT32 x = 0; x < file->apple_files_count; x++)
 	{
@@ -1697,7 +1706,7 @@ static char* apple_provide_file(void* userdata, size_t index)
 
 		const BOOL below =
 		    (strncmp(name, top, toplen) == 0) && ((name[toplen] == '\0') || (name[toplen] == '\\'));
-		const BOOL rc = !below || apple_download_entry(file, x, name);
+		const BOOL rc = !below || apple_download_entry(file, x, name, clipDataId);
 		free(name);
 		if (!rc)
 			goto fail;
@@ -1710,6 +1719,8 @@ static char* apple_provide_file(void* userdata, size_t index)
 	}
 
 fail:
+	if (locked)
+		cliprdr_file_context_unlock_remote_data(file, lockId);
 	free(top);
 	return result;
 }
@@ -3041,8 +3052,14 @@ UINT32 cliprdr_file_context_current_flags(CliprdrFileContext* file)
 	if (!file->file_formats_registered)
 		return 0;
 
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	/* Locking keeps a file copy running when either side's clipboard changes during it. */
+	return CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS | CB_HUGE_FILE_SUPPORT_ENABLED |
+	       CB_CAN_LOCK_CLIPDATA;
+#else
 	return CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS |
 	       CB_HUGE_FILE_SUPPORT_ENABLED; // |	       CB_CAN_LOCK_CLIPDATA;
+#endif
 }
 
 BOOL cliprdr_file_context_set_locally_available(CliprdrFileContext* file, BOOL available)

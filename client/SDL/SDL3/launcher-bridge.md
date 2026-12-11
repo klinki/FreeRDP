@@ -278,6 +278,11 @@ Finder reads pasteboard files synchronously: a paste blocks the session window
 until every byte has arrived. Without the launcher, every file offer is still put
 on the pasteboard this way.
 
+A Finder paste also locks the remote clipboard data when both sides support it;
+Windows refuses file reads without the lock once locking is negotiated. Mac
+files pasted in Windows stay readable after a later Mac copy for as long as
+Windows holds its lock on them.
+
 ### Receiving files through the launcher
 
 A client advertising `clipboard_transfer_v1` accepts the optional boolean
@@ -314,11 +319,10 @@ receive runs, and `unavailable` otherwise. `clipboard_cancel` with the same `req
 malformed clipboard commands are ignored and never end the session.
 
 A worker thread owned by the clipboard channel copies a snapshot of the offer's
-file list. When the server supports it, the worker sends a lock for the remote
-clipboard data. Windows honors it only when the client also advertises
-`CB_CAN_LOCK_CLIPDATA`, which this client does not, so a later Windows copy
-fails the receive with `sourceChanged`, as does any refused read after the
-remote clipboard changed. Each
+file list. On macOS the client advertises `CB_CAN_LOCK_CLIPDATA`, and when the
+server supports it too, the worker locks the remote clipboard data, so a later
+Windows copy does not interrupt the receive. Without a lock, a refused read
+after the remote clipboard changed fails the receive with `sourceChanged`. Each
 file range waits up to 120 seconds, which leaves time for an online-only file to
 download on the server. The worker never follows symbolic links or overwrites:
 top-level names that already exist get a Finder-style suffix (`Report 2.pdf`).
