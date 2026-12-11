@@ -308,15 +308,17 @@ arrives as `clipboard_transfer` events with the same `requestId` and a
 | `failure` | With `failed` only: `sourceChanged`, `disconnected`, `unavailable`, `destination`, `timedOut` or `busy` |
 
 Progress is sent at most four times per second, and whenever a new file starts.
-The terminal event is always sent. A request that cannot start (unknown or
-outdated offer, another receive running, transfers not enabled) gets a single
-`failed` event. `clipboard_cancel` with the same `requestId` stops the receive;
+The terminal event is always sent. A request that cannot start gets a single
+`failed` event: `sourceChanged` for an outdated offer, `busy` while another
+receive runs, and `unavailable` otherwise. `clipboard_cancel` with the same `requestId` stops the receive;
 malformed clipboard commands are ignored and never end the session.
 
 A worker thread owned by the clipboard channel copies a snapshot of the offer's
-file list. When the server supports it, the worker locks the remote clipboard
-data, so a later Windows copy does not change the files being received; without
-a lock, a remote clipboard change fails the receive with `sourceChanged`. Each
+file list. When the server supports it, the worker sends a lock for the remote
+clipboard data. Windows honors it only when the client also advertises
+`CB_CAN_LOCK_CLIPDATA`, which this client does not, so a later Windows copy
+fails the receive with `sourceChanged`, as does any refused read after the
+remote clipboard changed. Each
 file range waits up to 120 seconds, which leaves time for an online-only file to
 download on the server. The worker never follows symbolic links or overwrites:
 top-level names that already exist get a Finder-style suffix (`Report 2.pdf`).

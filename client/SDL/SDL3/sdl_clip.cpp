@@ -339,7 +339,9 @@ namespace
 				case ERROR_NOT_CONNECTED:
 					return Status::Disconnected;
 				default:
-					return changed() ? Status::Changed : Status::Failed;
+					/* The server may not honor the lock: a refusal after the remote clipboard
+					 * moved on is a source change either way. */
+					return (_generation != _offer) ? Status::Changed : Status::Failed;
 			}
 		}
 
