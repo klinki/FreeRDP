@@ -417,6 +417,86 @@ fail:
 	return rc;
 }
 
+/* A folder URI with a trailing '/' (as macOS writes them) becomes a directory descriptor
+ * named after the folder, followed by its contents. */
+WINPR_ATTR_NODISCARD
+static BOOL test_folder_uri_to_file_descriptors(void)
+{
+	BOOL rc = FALSE;
+	char* basePath = GetKnownSubPath(KNOWN_PATH_TEMP, "frdp-test-folder-uri");
+	char* folder = nullptr;
+	char* file = nullptr;
+	char* uris = nullptr;
+	FILEDESCRIPTORW* dsc = nullptr;
+	wClipboard* clipboard = ClipboardCreate();
+	if (!basePath || !clipboard)
+		goto fail;
+
+	size_t len = 0;
+	winpr_asprintf(&folder, &len, "%s/Folder name", basePath);
+	winpr_asprintf(&file, &len, "%s/Folder name/inner.txt", basePath);
+	if (!folder || !file)
+		goto fail;
+	if (!winpr_PathMakePath(folder, nullptr))
+		goto fail;
+	{
+		FILE* fp = winpr_fopen(file, "wb");
+		if (!fp)
+			goto fail;
+		const size_t written = fwrite("1234", 1, 4, fp);
+		(void)fclose(fp);
+		if (written != 4)
+			goto fail;
+	}
+
+	winpr_asprintf(&uris, &len, "file://%s/Folder%%20name/\r\n", basePath);
+	if (!uris)
+		goto fail;
+
+	{
+		const UINT32 srcId = ClipboardRegisterFormat(clipboard, "text/uri-list");
+		const UINT32 dstId = ClipboardRegisterFormat(clipboard, "FileGroupDescriptorW");
+		if (!test_ClipboardSetData(clipboard, srcId, uris, (UINT32)strlen(uris) + 1))
+			goto fail;
+		UINT32 size = 0;
+		dsc = test_ClipboardGetData(clipboard, dstId, &size);
+		if (!dsc || (size != 2 * sizeof(FILEDESCRIPTORW)))
+		{
+			test_log("folder URI gave %" PRIu32 " bytes of descriptors", size);
+			goto fail;
+		}
+	}
+
+	{
+		char* first = ConvertWCharToUtf8Alloc(dsc[0].cFileName, nullptr);
+		char* second = ConvertWCharToUtf8Alloc(dsc[1].cFileName, nullptr);
+		const BOOL names = first && second && (strcmp(first, "Folder name") == 0) &&
+		                   (strcmp(second, "Folder name\\inner.txt") == 0);
+		if (!names)
+			test_log("folder URI descriptors: '%s', '%s'", first, second);
+		free(first);
+		free(second);
+		if (!names || !(dsc[0].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+			goto fail;
+	}
+	rc = TRUE;
+
+fail:
+	if (!rc)
+		test_log("folder text/uri-list -> FileGroupDescriptorW conversion failed");
+	if (file)
+		(void)winpr_DeleteFile(file);
+	if (folder)
+		(void)winpr_RemoveDirectory(folder);
+	free(dsc);
+	free(uris);
+	free(file);
+	free(folder);
+	free(basePath);
+	ClipboardDestroy(clipboard);
+	return rc;
+}
+
 /* image/bmp from the clipboard has a plain BITMAPINFOHEADER and is stored bottom-up */
 WINPR_ATTR_NODISCARD
 static BOOL test_is_plain_bmp(const BYTE* bmp, size_t size)
@@ -645,6 +725,8 @@ int TestClipboardFormats(int argc, char* argv[])
 		return -1;
 
 	if (!test_file_descriptors_to_uri_list())
+		return -1;
+	if (!test_folder_uri_to_file_descriptors())
 		return -1;
 
 	wClipboard* clipboard = ClipboardCreate();
