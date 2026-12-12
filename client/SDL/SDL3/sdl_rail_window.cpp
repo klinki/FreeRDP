@@ -566,10 +566,22 @@ static int toPoints(int pixels, float density)
 	return static_cast<int>(std::lroundf(static_cast<float>(pixels) / density));
 }
 
+/* SDL gives a popup the scale of its parent only when it is created. */
+float SdlRailWindow::pixelDensity() const
+{
+	SDL_Window* window = _win->window();
+	if (_isPopup && !_mapped)
+	{
+		if (SDL_Window* parent = SDL_GetWindowParent(window))
+			window = parent;
+	}
+	return windowDensity(window);
+}
+
 /* Caller holds _gfxLock. */
 SDL_Point SdlRailWindow::sizeInPoints(const SDL_Point& pixels)
 {
-	_density = windowDensity(_win->window());
+	_density = pixelDensity();
 	_sizePixels = pixels;
 	_sizePoints = { std::max(1, toPoints(pixels.x, _density)),
 		            std::max(1, toPoints(pixels.y, _density)) };
@@ -587,7 +599,7 @@ SDL_Point SdlRailWindow::localSize()
 		return {};
 	const bool sameW = (points.x == _sizePoints.x);
 	const bool sameH = (points.y == _sizePoints.y);
-	if (sameW && sameH && (std::fabs(windowDensity(_win->window()) - _density) > 0.001f))
+	if (sameW && sameH && (std::fabs(pixelDensity() - _density) > 0.001f))
 	{
 		_densityChanged = true;
 		_geometryDirty = true;
@@ -716,7 +728,7 @@ void SdlRailWindow::placePopup(const SDL_Rect& vis, const SDL_Rect& parentRect)
 		_requestedRel = rel;
 		_requestedAt = SDL_GetTicks();
 	}
-	const float density = windowDensity(_win->window());
+	const float density = pixelDensity();
 	if (!SDL_SetWindowPosition(_win->window(), toPoints(rel.x, density), toPoints(rel.y, density)))
 	{
 		WLog_VRB(TAG, "popup reposition unsupported id=0x%08" PRIx32 ": %s",
@@ -1018,7 +1030,7 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 		const int padH = bandH - m.y - m.h;
 		const auto toOuter = [](int track, int pad)
 		{ return (track > 0) ? std::max(1, track + pad) : 0; };
-		const float density = windowDensity(_win->window());
+		const float density = pixelDensity();
 		const int minW = toOuter(_minSize.x, padW);
 		const int minH = toOuter(_minSize.y, padH);
 		SDL_SetWindowMinimumSize(_win->window(), toPoints(std::clamp(minW, 0, vis.w), density),
@@ -1057,6 +1069,12 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 		/* Apply position and size if changed. */
 		if (_isPopup && parent)
 		{
+			/* SDL sends the size of a popup with its position. */
+			if (((cw != points.x) || (ch != points.y)) && _win->resize(points))
+			{
+				cw = points.x;
+				ch = points.y;
+			}
 			placePopup(vis, parentRect);
 			applied = true;
 		}
