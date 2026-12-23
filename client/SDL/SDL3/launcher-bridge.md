@@ -262,3 +262,80 @@ suppressed output stays suppressed. Combined redraw waits for successful resume.
 Requests and stage results log the mode without frame content or credentials.
 No decoder reset, codec change, remote input, or normal-session reconnect is
 performed by these methods. Packet success is not proof of visual recovery.
+
+## Clipboard files
+
+The macOS SDL client requests remote file descriptors without waiting on the
+SDL event thread. Only after the channel response arrives does it publish
+native file URLs. A failed descriptor response is not retried through the
+URI-list aliases. Clipboard format-data replies are untagged: a superseded
+request keeps the wire slot until its reply is drained, and new offers never
+reuse its data. A reply that has not arrived 30 seconds after its request timed
+out no longer holds the slot, so a peer that never replies cannot disable the
+clipboard for the rest of the session. The window never waits on that request.
+
+Finder reads pasteboard files synchronously: a paste blocks the session window
+until every byte has arrived. Without the launcher, every file offer is still put
+on the pasteboard this way.
+
+A Finder paste also locks the remote clipboard data when both sides support it;
+Windows refuses file reads without the lock once locking is negotiated. Mac
+files pasted in Windows stay readable after a later Mac copy for as long as
+Windows holds its lock on them.
+
+### Receiving files through the launcher
+
+A client advertising `clipboard_transfer_v1` accepts the optional boolean
+`start.clipboardTransfers`. When true, only offers of at most 256 entries and
+16 MiB whose file sizes are all known go to the pasteboard. Larger offers are
+announced to the launcher instead, which can receive them into a folder.
+
+Each remote clipboard change produces a `clipboard_files` event. A file offer
+carries a positive `clipboardOffer` identifier, `clipboardItems` (top-level
+items), `fileCount` (regular files), `totalBytes` when every size is known, and
+`clipboardInFinder`, which tells whether Finder paste can also read it. When the
+remote clipboard no longer holds files, `clipboardOffer` is 0 and the other
+fields are absent. File names are never part of this event.
+
+The launcher sends `clipboard_receive` with a string `requestId` of at most 128
+characters, the `clipboardOffer` it saw, and `clipboardDestination`, an absolute
+directory path without symbolic links. One receive runs at a time. Progress
+arrives as `clipboard_transfer` events with the same `requestId` and a
+`clipboardTransfer` object:
+
+| Field | Meaning |
+| --- | --- |
+| `sequence` | Increases with every event of the request |
+| `phase` | `preparing`, `copying`, then one of `finished`, `cancelled`, `failed` |
+| `completedBytes` | Bytes written so far |
+| `totalBytes`, `fileCount` | Known after preparing; stable afterwards |
+| `fileIndex`, `fileName` | Current regular file (1-based) and its base name |
+| `failure` | With `failed` only: `sourceChanged`, `disconnected`, `unavailable`, `destination`, `timedOut` or `busy` |
+
+Progress is sent at most four times per second, and whenever a new file starts.
+The terminal event is always sent. A request that cannot start gets a single
+`failed` event: `sourceChanged` for an outdated offer, `busy` while another
+receive runs, and `unavailable` otherwise. `clipboard_cancel` with the same `requestId` stops the receive;
+malformed clipboard commands are ignored and never end the session.
+
+A worker thread owned by the clipboard channel copies a snapshot of the offer's
+file list. On macOS the client advertises `CB_CAN_LOCK_CLIPDATA`, and when the
+server supports it too, the worker locks the remote clipboard data, so a later
+Windows copy does not interrupt the receive. A refused read is retried three
+times, half a second apart, because Windows can refuse the first reads under a
+new lock right after a cancelled receive. Without a lock, a refused read after
+the remote clipboard changed fails the receive with `sourceChanged`. Each
+file range waits up to 120 seconds, which leaves time for an online-only file to
+download on the server. The worker never follows symbolic links or overwrites:
+top-level names that already exist get a Finder-style suffix (`Report 2.pdf`).
+Each file is written under a hidden temporary name and renamed into place
+without replacement once complete, with its remote modification time.
+Cancellation, failure or disconnect removes the incomplete file and keeps the
+files already completed. Channel teardown, including automatic reconnect, ends
+the receive as `disconnected` and joins the worker before the channel context is
+released.
+
+`TestSDLClipTransfer` covers name validation, the Finder size limit, collisions,
+nested folders, cancellation, failures and destination checks with a simulated
+server. `TestSDLLauncherTransport` covers the opt-in, malformed commands and the
+event formats.

@@ -193,13 +193,20 @@ struct cliprdr_file_context
 	size_t apple_top_level_count;
 	char* apple_download_dir;
 
-	/* The pending FILECONTENTS request, answered on the channel thread */
+	/* Pending FILECONTENTS requests, answered on the channel thread. A Finder paste on
+	 * the main thread and a launcher receive worker may each have one outstanding. */
 	CRITICAL_SECTION apple_lock;
-	HANDLE apple_contents_event;
+	BOOL apple_lock_initialized;
 	UINT32 apple_stream_id;
-	BOOL apple_contents_success;
-	BYTE* apple_contents_data;
-	UINT32 apple_contents_size;
+	UINT32 apple_clip_data_id;
+	struct
+	{
+		UINT32 streamId; /* 0 while the slot is free */
+		HANDLE event;
+		BOOL success;
+		BYTE* data;
+		UINT32 size;
+	} apple_waiters[4];
 #endif
 
 	/* File clipping */
@@ -1410,8 +1417,10 @@ static void apple_clear_server_files(CliprdrFileContext* file)
 	file->apple_download_dir = nullptr;
 }
 
-static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listIndex, UINT32 flags,
-                                        UINT64 offset, UINT32 size, BYTE** pdata, UINT32* plen)
+/* Requests FILECONTENTS and waits for the reply. Any thread except the channel thread. */
+static UINT apple_request_contents(CliprdrFileContext* file, UINT32 listIndex, UINT32 flags,
+                                   UINT64 offset, UINT32 size, const UINT32* clipDataId,
+                                   HANDLE cancel, UINT32 timeout, BYTE** pdata, UINT32* plen)
 {
 	WINPR_ASSERT(file);
 	WINPR_ASSERT(pdata);
@@ -1421,8 +1430,8 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listInd
 	*plen = 0;
 
 	CliprdrClientContext* cliprdr = file->context;
-	if (!cliprdr || !cliprdr->ClientFileContentsRequest)
-		return FALSE;
+	if (!cliprdr || !cliprdr->ClientFileContentsRequest || !file->apple_lock_initialized)
+		return ERROR_NOT_CONNECTED;
 
 	CLIPRDR_FILE_CONTENTS_REQUEST request = WINPR_C_ARRAY_INIT;
 	request.common.msgType = CB_FILECONTENTS_REQUEST;
@@ -1431,42 +1440,89 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listInd
 	request.nPositionLow = (UINT32)(offset & 0xFFFFFFFF);
 	request.nPositionHigh = (UINT32)(offset >> 32);
 	request.cbRequested = size;
+	if (clipDataId)
+	{
+		request.haveClipDataId = TRUE;
+		request.clipDataId = *clipDataId;
+	}
 
+	size_t slot = ARRAYSIZE(file->apple_waiters);
 	EnterCriticalSection(&file->apple_lock);
-	request.streamId = ++file->apple_stream_id;
-	file->apple_contents_success = FALSE;
-	free(file->apple_contents_data);
-	file->apple_contents_data = nullptr;
-	file->apple_contents_size = 0;
-	(void)ResetEvent(file->apple_contents_event);
+	for (size_t x = 0; x < ARRAYSIZE(file->apple_waiters); x++)
+	{
+		if (file->apple_waiters[x].streamId == 0)
+		{
+			slot = x;
+			break;
+		}
+	}
+	if (slot < ARRAYSIZE(file->apple_waiters))
+	{
+		if (++file->apple_stream_id == 0)
+			++file->apple_stream_id;
+		request.streamId = file->apple_stream_id;
+		file->apple_waiters[slot].streamId = request.streamId;
+		file->apple_waiters[slot].success = FALSE;
+		file->apple_waiters[slot].data = nullptr;
+		file->apple_waiters[slot].size = 0;
+		(void)ResetEvent(file->apple_waiters[slot].event);
+	}
 	LeaveCriticalSection(&file->apple_lock);
+	if (slot >= ARRAYSIZE(file->apple_waiters))
+		return ERROR_BUSY;
 
-	if (cliprdr->ClientFileContentsRequest(cliprdr, &request) != CHANNEL_RC_OK)
-		return FALSE;
-
-	rdpContext* context = cliprdr->rdpcontext;
-	WINPR_ASSERT(context);
-
-	HANDLE hdl[2] = { freerdp_abort_event(context), file->apple_contents_event };
-	const UINT32 timeout = freerdp_settings_get_uint32(context->settings, FreeRDP_TcpAckTimeout);
-	if (WaitForMultipleObjects(ARRAYSIZE(hdl), hdl, FALSE, timeout) != WAIT_OBJECT_0 + 1)
+	UINT rc = ERROR_NOT_CONNECTED;
+	if (cliprdr->ClientFileContentsRequest(cliprdr, &request) == CHANNEL_RC_OK)
 	{
-		WLog_Print(file->log, WLOG_ERROR, "no file contents reply for stream %" PRIu32,
-		           request.streamId);
-		return FALSE;
+		rdpContext* context = cliprdr->rdpcontext;
+		WINPR_ASSERT(context);
+
+		HANDLE hdl[3] = { freerdp_abort_event(context), file->apple_waiters[slot].event, cancel };
+		const DWORD count = cancel ? 3 : 2;
+		const DWORD status = WaitForMultipleObjects(count, hdl, FALSE, timeout);
+		if (status == WAIT_OBJECT_0 + 1)
+			rc = CHANNEL_RC_OK;
+		else if (status == WAIT_OBJECT_0 + 2)
+			rc = ERROR_CANCELLED;
+		else if (status == WAIT_TIMEOUT)
+			rc = ERROR_TIMEOUT;
+		if (rc != CHANNEL_RC_OK)
+			WLog_Print(file->log, WLOG_WARN, "no file contents reply for stream %" PRIu32,
+			           request.streamId);
 	}
 
 	EnterCriticalSection(&file->apple_lock);
-	const BOOL rc = file->apple_contents_success;
-	if (rc)
+	if (rc == CHANNEL_RC_OK)
 	{
-		*pdata = file->apple_contents_data;
-		*plen = file->apple_contents_size;
-		file->apple_contents_data = nullptr;
-		file->apple_contents_size = 0;
+		if (file->apple_waiters[slot].success)
+		{
+			*pdata = file->apple_waiters[slot].data;
+			*plen = file->apple_waiters[slot].size;
+			file->apple_waiters[slot].data = nullptr;
+		}
+		else
+			rc = ERROR_INVALID_DATA;
 	}
+	free(file->apple_waiters[slot].data);
+	file->apple_waiters[slot].data = nullptr;
+	file->apple_waiters[slot].size = 0;
+	file->apple_waiters[slot].streamId = 0;
 	LeaveCriticalSection(&file->apple_lock);
 	return rc;
+}
+
+static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listIndex, UINT32 flags,
+                                        UINT64 offset, UINT32 size, const UINT32* clipDataId,
+                                        BYTE** pdata, UINT32* plen)
+{
+	WINPR_ASSERT(file);
+	CliprdrClientContext* cliprdr = file->context;
+	if (!cliprdr || !cliprdr->rdpcontext)
+		return FALSE;
+	const UINT32 timeout =
+	    freerdp_settings_get_uint32(cliprdr->rdpcontext->settings, FreeRDP_TcpAckTimeout);
+	return apple_request_contents(file, listIndex, flags, offset, size, clipDataId, nullptr,
+	                              timeout, pdata, plen) == CHANNEL_RC_OK;
 }
 
 static UINT
@@ -1480,7 +1536,16 @@ cliprdr_file_context_apple_contents_response(CliprdrClientContext* cliprdr_conte
 	WINPR_ASSERT(file);
 
 	EnterCriticalSection(&file->apple_lock);
-	if (response->streamId != file->apple_stream_id)
+	size_t slot = ARRAYSIZE(file->apple_waiters);
+	for (size_t x = 0; (response->streamId != 0) && (x < ARRAYSIZE(file->apple_waiters)); x++)
+	{
+		if (file->apple_waiters[x].streamId == response->streamId)
+		{
+			slot = x;
+			break;
+		}
+	}
+	if (slot >= ARRAYSIZE(file->apple_waiters))
 	{
 		/* A late reply to a request that already timed out */
 		WLog_Print(file->log, WLOG_WARN,
@@ -1492,25 +1557,30 @@ cliprdr_file_context_apple_contents_response(CliprdrClientContext* cliprdr_conte
 
 	BOOL success = (response->common.msgFlags & CB_RESPONSE_OK) &&
 	               !(response->common.msgFlags & CB_RESPONSE_FAIL);
+	free(file->apple_waiters[slot].data);
+	file->apple_waiters[slot].data = nullptr;
+	file->apple_waiters[slot].size = 0;
 	if (success && response->requestedData && (response->cbRequested > 0))
 	{
-		file->apple_contents_data = malloc(response->cbRequested);
-		if (file->apple_contents_data)
+		file->apple_waiters[slot].data = malloc(response->cbRequested);
+		if (file->apple_waiters[slot].data)
 		{
-			memcpy(file->apple_contents_data, response->requestedData, response->cbRequested);
-			file->apple_contents_size = response->cbRequested;
+			memcpy(file->apple_waiters[slot].data, response->requestedData,
+			       response->cbRequested);
+			file->apple_waiters[slot].size = response->cbRequested;
 		}
 		else
 			success = FALSE;
 	}
-	file->apple_contents_success = success;
-	(void)SetEvent(file->apple_contents_event);
+	file->apple_waiters[slot].success = success;
+	(void)SetEvent(file->apple_waiters[slot].event);
 	LeaveCriticalSection(&file->apple_lock);
 	return CHANNEL_RC_OK;
 }
 
 static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
-                                const FILEDESCRIPTORW* descriptor, const char* path)
+                                const FILEDESCRIPTORW* descriptor, const char* path,
+                                const UINT32* clipDataId)
 {
 	WINPR_ASSERT(file);
 	WINPR_ASSERT(descriptor);
@@ -1524,7 +1594,7 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
 		BYTE* data = nullptr;
 		UINT32 len = 0;
 		const BOOL rc = apple_request_file_contents(file, listIndex, FILECONTENTS_SIZE, 0,
-		                                            sizeof(UINT64), &data, &len);
+		                                            sizeof(UINT64), clipDataId, &data, &len);
 		if (rc && (len >= sizeof(UINT64)))
 			memcpy(&size, data, sizeof(size));
 		free(data);
@@ -1544,7 +1614,7 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
 		BYTE* data = nullptr;
 		UINT32 len = 0;
 		if (!apple_request_file_contents(file, listIndex, FILECONTENTS_RANGE, offset, requested,
-		                                 &data, &len) ||
+		                                 clipDataId, &data, &len) ||
 		    (len == 0) || (fwrite(data, 1, len, fp) != len))
 		{
 			free(data);
@@ -1563,7 +1633,8 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
 }
 
 /* Download the file, or the directory with everything below it */
-static BOOL apple_download_entry(CliprdrFileContext* file, UINT32 listIndex, const char* name)
+static BOOL apple_download_entry(CliprdrFileContext* file, UINT32 listIndex, const char* name,
+                                 const UINT32* clipDataId)
 {
 	WINPR_ASSERT(file);
 	WINPR_ASSERT(name);
@@ -1594,7 +1665,7 @@ static BOOL apple_download_entry(CliprdrFileContext* file, UINT32 listIndex, con
 		*slash = '/';
 		if (parent)
 		{
-			rc = apple_download_file(file, listIndex, descriptor, path);
+			rc = apple_download_file(file, listIndex, descriptor, path, clipDataId);
 			if (!rc)
 				WLog_Print(file->log, WLOG_ERROR, "failed to download %s", name);
 		}
@@ -1620,6 +1691,12 @@ static char* apple_provide_file(void* userdata, size_t index)
 		return nullptr;
 	const size_t toplen = strlen(top);
 
+	/* When both sides support locking, Windows refuses file contents requests without a
+	 * lock, and the lock keeps the files readable if the Windows clipboard changes. */
+	UINT32 lockId = 0;
+	const BOOL locked = cliprdr_file_context_lock_remote_data(file, &lockId);
+	const UINT32* clipDataId = locked ? &lockId : nullptr;
+
 	char* result = nullptr;
 	for (UINT32 x = 0; x < file->apple_files_count; x++)
 	{
@@ -1629,7 +1706,7 @@ static char* apple_provide_file(void* userdata, size_t index)
 
 		const BOOL below =
 		    (strncmp(name, top, toplen) == 0) && ((name[toplen] == '\0') || (name[toplen] == '\\'));
-		const BOOL rc = !below || apple_download_entry(file, x, name);
+		const BOOL rc = !below || apple_download_entry(file, x, name, clipDataId);
 		free(name);
 		if (!rc)
 			goto fail;
@@ -1642,6 +1719,8 @@ static char* apple_provide_file(void* userdata, size_t index)
 	}
 
 fail:
+	if (locked)
+		cliprdr_file_context_unlock_remote_data(file, lockId);
 	free(top);
 	return result;
 }
@@ -2501,12 +2580,14 @@ void cliprdr_file_context_free(CliprdrFileContext* file)
 #endif
 #if defined(WITH_CLIPRDR_FILE_APPLE)
 	apple_clear_server_files(file);
-	free(file->apple_contents_data);
-	if (file->apple_contents_event)
+	for (size_t x = 0; x < ARRAYSIZE(file->apple_waiters); x++)
 	{
-		(void)CloseHandle(file->apple_contents_event);
-		DeleteCriticalSection(&file->apple_lock);
+		free(file->apple_waiters[x].data);
+		if (file->apple_waiters[x].event)
+			(void)CloseHandle(file->apple_waiters[x].event);
 	}
+	if (file->apple_lock_initialized)
+		DeleteCriticalSection(&file->apple_lock);
 #endif
 	HashTable_Free(file->local_streams);
 	winpr_RemoveDirectory(file->path);
@@ -2872,10 +2953,11 @@ CliprdrFileContext* cliprdr_file_context_new(void* context)
 #if defined(WITH_CLIPRDR_FILE_APPLE)
 	if (!InitializeCriticalSectionAndSpinCount(&file->apple_lock, 4000))
 		goto fail;
-	if (!(file->apple_contents_event = CreateEvent(nullptr, TRUE, FALSE, nullptr)))
+	file->apple_lock_initialized = TRUE;
+	for (size_t x = 0; x < ARRAYSIZE(file->apple_waiters); x++)
 	{
-		DeleteCriticalSection(&file->apple_lock);
-		goto fail;
+		if (!(file->apple_waiters[x].event = CreateEvent(nullptr, TRUE, FALSE, nullptr)))
+			goto fail;
 	}
 #endif
 
@@ -2970,8 +3052,14 @@ UINT32 cliprdr_file_context_current_flags(CliprdrFileContext* file)
 	if (!file->file_formats_registered)
 		return 0;
 
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	/* Locking keeps a file copy running when either side's clipboard changes during it. */
+	return CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS | CB_HUGE_FILE_SUPPORT_ENABLED |
+	       CB_CAN_LOCK_CLIPDATA;
+#else
 	return CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS |
 	       CB_HUGE_FILE_SUPPORT_ENABLED; // |	       CB_CAN_LOCK_CLIPDATA;
+#endif
 }
 
 BOOL cliprdr_file_context_set_locally_available(CliprdrFileContext* file, BOOL available)
@@ -3005,6 +3093,116 @@ BOOL cliprdr_file_context_has_local_support(CliprdrFileContext* file)
 #endif
 }
 
+BOOL cliprdr_file_context_uses_native_pasteboard(void)
+{
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	return TRUE;
+#else
+	return FALSE;
+#endif
+}
+
+void cliprdr_file_context_invalidate_native_offer(void)
+{
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	cliprdr_file_apple_invalidate();
+#endif
+}
+
+BOOL cliprdr_file_context_offer_native_files(CliprdrFileContext* file, const void* data, size_t size,
+                                              cliprdr_file_context_data_fkt fkt, void* userdata,
+                                              const char** mime_types, size_t count)
+{
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	if (!file->context || !data || !apple_set_server_files(file, data, size))
+		return FALSE;
+
+	WLog_Print(file->log, WLOG_DEBUG, "offering %" PRIuz " server files (%" PRIu32 " entries)",
+	           file->apple_top_level_count, file->apple_files_count);
+	return cliprdr_file_apple_offer(file->apple_top_level_count, apple_provide_file, file,
+	                                mime_types, count, fkt, userdata);
+#else
+	WINPR_UNUSED(file);
+	WINPR_UNUSED(data);
+	WINPR_UNUSED(size);
+	WINPR_UNUSED(fkt);
+	WINPR_UNUSED(userdata);
+	WINPR_UNUSED(mime_types);
+	WINPR_UNUSED(count);
+	return FALSE;
+#endif
+}
+
+UINT cliprdr_file_context_request_contents(CliprdrFileContext* file, UINT32 listIndex,
+                                           UINT32 flags, UINT64 offset, UINT32 size,
+                                           const UINT32* clipDataId, HANDLE cancel, UINT32 timeout,
+                                           BYTE** pdata, UINT32* plen)
+{
+	WINPR_ASSERT(file);
+	WINPR_ASSERT(pdata);
+	WINPR_ASSERT(plen);
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	return apple_request_contents(file, listIndex, flags, offset, size, clipDataId, cancel,
+	                              timeout, pdata, plen);
+#else
+	WINPR_UNUSED(listIndex);
+	WINPR_UNUSED(flags);
+	WINPR_UNUSED(offset);
+	WINPR_UNUSED(size);
+	WINPR_UNUSED(clipDataId);
+	WINPR_UNUSED(cancel);
+	WINPR_UNUSED(timeout);
+	*pdata = nullptr;
+	*plen = 0;
+	return ERROR_NOT_SUPPORTED;
+#endif
+}
+
+BOOL cliprdr_file_context_lock_remote_data(CliprdrFileContext* file, UINT32* clipDataId)
+{
+	WINPR_ASSERT(file);
+	WINPR_ASSERT(clipDataId);
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	CliprdrClientContext* cliprdr = file->context;
+	if (!cliprdr || !cliprdr->ClientLockClipboardData || !file->apple_lock_initialized ||
+	    !(cliprdr_file_context_remote_get_flags(file) & CB_CAN_LOCK_CLIPDATA))
+		return FALSE;
+
+	EnterCriticalSection(&file->apple_lock);
+	if (++file->apple_clip_data_id == 0)
+		++file->apple_clip_data_id;
+	const UINT32 id = file->apple_clip_data_id;
+	LeaveCriticalSection(&file->apple_lock);
+
+	CLIPRDR_LOCK_CLIPBOARD_DATA lock = WINPR_C_ARRAY_INIT;
+	lock.common.msgType = CB_LOCK_CLIPDATA;
+	lock.clipDataId = id;
+	if (cliprdr->ClientLockClipboardData(cliprdr, &lock) != CHANNEL_RC_OK)
+		return FALSE;
+	*clipDataId = id;
+	return TRUE;
+#else
+	return FALSE;
+#endif
+}
+
+void cliprdr_file_context_unlock_remote_data(CliprdrFileContext* file, UINT32 clipDataId)
+{
+	WINPR_ASSERT(file);
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	CliprdrClientContext* cliprdr = file->context;
+	if (!cliprdr || !cliprdr->ClientUnlockClipboardData)
+		return;
+	CLIPRDR_UNLOCK_CLIPBOARD_DATA unlock = WINPR_C_ARRAY_INIT;
+	unlock.common.msgType = CB_UNLOCK_CLIPDATA;
+	unlock.clipDataId = clipDataId;
+	if (cliprdr->ClientUnlockClipboardData(cliprdr, &unlock) != CHANNEL_RC_OK)
+		WLog_Print(file->log, WLOG_WARN, "could not unlock clipboard data %" PRIu32, clipDataId);
+#else
+	WINPR_UNUSED(clipDataId);
+#endif
+}
+
 BOOL cliprdr_file_context_set_local_clipboard_data(CliprdrFileContext* file,
                                                    cliprdr_file_context_data_fkt fkt,
                                                    void* userdata, const char** mime_types,
@@ -3030,13 +3228,8 @@ BOOL cliprdr_file_context_set_local_clipboard_data(CliprdrFileContext* file,
 	/* Only the file list is fetched now, the contents follow on paste */
 	size_t size = 0;
 	const void* data = fkt(userdata, "FileGroupDescriptorW", &size);
-	if (!data || !apple_set_server_files(file, data, size))
-		return FALSE;
-
-	WLog_Print(file->log, WLOG_DEBUG, "offering %" PRIuz " server files (%" PRIu32 " entries)",
-	           file->apple_top_level_count, file->apple_files_count);
-	return cliprdr_file_apple_offer(file->apple_top_level_count, apple_provide_file, file,
-	                                mime_types, count, fkt, userdata);
+	return cliprdr_file_context_offer_native_files(file, data, size, fkt, userdata, mime_types,
+	                                               count);
 #else
 	WINPR_UNUSED(file);
 	WINPR_UNUSED(fkt);

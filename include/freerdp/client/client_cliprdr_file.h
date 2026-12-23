@@ -123,6 +123,38 @@ extern "C"
 	typedef const void* (*cliprdr_file_context_data_fkt)(void* userdata, const char* mime_type,
 	                                                     size_t* size);
 
+	/** Whether the build offers remote files via the native pasteboard. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL cliprdr_file_context_uses_native_pasteboard(void);
+
+	/** Invalidate an old native pasteboard offer, without deleting completed downloads.
+	 * Call on the same thread that publishes offers. No-op in other builds. */
+	FREERDP_API void cliprdr_file_context_invalidate_native_offer(void);
+
+	/** Publish previously received native file descriptors. No network request is made here. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL cliprdr_file_context_offer_native_files(
+	    CliprdrFileContext* file, const void* data, size_t size,
+	    cliprdr_file_context_data_fkt fkt, void* userdata, const char** mime_types, size_t count);
+
+	/** Requests remote file contents and waits for the reply, on any thread except the
+	 * clipboard channel thread. clipDataId is optional; cancel is an optional event.
+	 * Returns CHANNEL_RC_OK, ERROR_CANCELLED, ERROR_TIMEOUT, ERROR_INVALID_DATA (the server
+	 * failed the request), ERROR_BUSY or ERROR_NOT_CONNECTED. *pdata must be freed.
+	 * Only builds with native pasteboard support implement it (ERROR_NOT_SUPPORTED). */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API UINT cliprdr_file_context_request_contents(
+	    CliprdrFileContext* file, UINT32 listIndex, UINT32 flags, UINT64 offset, UINT32 size,
+	    const UINT32* clipDataId, HANDLE cancel, UINT32 timeout, BYTE** pdata, UINT32* plen);
+
+	/** Asks the server to keep the current file stream data until it is unlocked.
+	 * Returns FALSE when the server does not support locking. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL cliprdr_file_context_lock_remote_data(CliprdrFileContext* file,
+	                                                       UINT32* clipDataId);
+	FREERDP_API void cliprdr_file_context_unlock_remote_data(CliprdrFileContext* file,
+	                                                         UINT32 clipDataId);
+
 	/** \brief offers the server clipboard on the local clipboard, where only the file context
 	 * can offer files there
 	 *

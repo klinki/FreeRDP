@@ -12,11 +12,23 @@
 #include <vector>
 #include <freerdp/freerdp.h>
 #include <winpr/json.h>
+#include "sdl_clip_transfer.hpp"
 #include "sdl_monitor_selection.hpp"
 #include "sdl_refresh.hpp"
 #include "sdl_window_geometry.hpp"
 
 class SdlContext;
+
+/** Receives clipboard file commands from the launcher. Calls arrive on the bridge reader
+ * thread and must not block or call back into the launcher's handler registration. */
+class SdlClipboardTransferHandler
+{
+  public:
+	virtual ~SdlClipboardTransferHandler() = default;
+	virtual void receiveClipboardFiles(const std::string& requestId,
+	                                   const std::string& destination, uint64_t offer) = 0;
+	virtual void cancelClipboardFiles(const std::string& requestId) = 0;
+};
 
 class SdlLauncher
 {
@@ -71,6 +83,12 @@ class SdlLauncher
     bool sendPerformance(Json event);
     void requestPerformanceOverlay(bool visible);
     void requestPerformanceDetails();
+	// Clipboard file transfers (clipboard_transfer_v1), opted in by start.clipboardTransfers.
+	bool clipboardTransfersEnabled() const { return _clipboardTransfers; }
+	void setClipboardHandler(SdlClipboardTransferHandler* handler);
+	// The remote clipboard's current file offer; offer 0 means it holds no files.
+	bool sendClipboardFiles(uint64_t offer, const SdlClipFileList* list, bool inFinder);
+	bool sendClipboardTransfer(const std::string& requestId, const SdlClipProgress& progress);
 	// Composing RDP thread only, after the completed BGRA frame's writes finish.
 	bool captureThumbnail(const BYTE* bgra, UINT32 width, UINT32 height, UINT32 stride);
 	static bool isAuthenticationError(UINT32 error);
@@ -123,6 +141,9 @@ class SdlLauncher
 	std::thread _reader, _writer, _thumbnailWorker;
 	std::atomic<bool> _confirmSessionClose{ false }, _thumbnailEnabled{ false }, _connected{ false };
 	std::atomic<bool> _reverseMouseWheel{ false };
+	std::atomic<bool> _clipboardTransfers{ false };
+	std::mutex _clipboardMutex; // Guards _clipboardHandler and calls into it.
+	SdlClipboardTransferHandler* _clipboardHandler = nullptr;
 	std::atomic<uint32_t> _screenRefresh{ 0 };
 	std::atomic<bool> _cancelled{ false }, _closing{ false }, _focus{ false };
 	std::atomic<bool> _hadConnected{ false }, _terminal{ false };
