@@ -285,9 +285,37 @@ static void testDestination()
 	removeTree(root);
 }
 
+static void testSingleFile()
+{
+	SdlClipFileList list;
+	SdlClipFile folder;
+	folder.path = "folder";
+	folder.directory = true;
+	SdlClipFile file;
+	file.path = "folder/sub/b.bin";
+	file.size = 7;
+	file.listIndex = 1;
+	list.files = { folder, file };
+	list.topLevelCount = 1;
+	list.fileCount = 1;
+
+	CHECK(!list.single(0)); /* a folder */
+	CHECK(!list.single(2));
+	const auto single = list.single(1);
+	CHECK(single && single->files.size() == 1);
+	CHECK(single->files.front().path == "b.bin");
+	CHECK(single->files.front().listIndex == 1); /* still the server's index */
+	CHECK(single->topLevelCount == 1 && single->fileCount == 1);
+	CHECK(single->totalBytes && *single->totalBytes == 7);
+
+	list.files[1].size.reset();
+	CHECK(!list.single(1)->totalBytes);
+}
+
 int main()
 {
 	testFileList();
+	testSingleFile();
 	testTransfer();
 	testCancelAndFailure();
 	testDestination();

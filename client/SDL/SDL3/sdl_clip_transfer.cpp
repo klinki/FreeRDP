@@ -236,6 +236,20 @@ bool SdlClipFileList::parse(const std::uint8_t* data, std::size_t size, SdlClipF
 	return rc;
 }
 
+std::optional<SdlClipFileList> SdlClipFileList::single(std::size_t index) const
+{
+	if (index >= files.size() || files[index].directory)
+		return std::nullopt;
+	SdlClipFileList list;
+	list.files.push_back(files[index]);
+	auto& file = list.files.front();
+	file.path = split(file.path).back();
+	list.topLevelCount = 1;
+	list.fileCount = 1;
+	list.totalBytes = file.size;
+	return list;
+}
+
 bool SdlClipFileList::smallEnoughForFinder() const
 {
 	return totalBytes && (*totalBytes <= finderByteLimit) && (files.size() <= finderEntryLimit);

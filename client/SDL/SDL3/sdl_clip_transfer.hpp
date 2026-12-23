@@ -45,6 +45,9 @@ struct SdlClipFileList
 	[[nodiscard]] static bool parse(const std::uint8_t* data, std::size_t size,
 	                                SdlClipFileList& list);
 
+	/** The file at an index of files, alone and without its folders. Empty for a folder. */
+	[[nodiscard]] std::optional<SdlClipFileList> single(std::size_t index) const;
+
 	/** Whether Finder paste may read this offer without a long block. */
 	[[nodiscard]] bool smallEnoughForFinder() const;
 };

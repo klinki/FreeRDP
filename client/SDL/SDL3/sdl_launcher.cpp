@@ -45,7 +45,7 @@ namespace
 		"auth", "certificate", "focus", "retry", "display_uuid", "per_monitor_scaling",
 		"dynamic_resolution", "multimon", "close_confirmation", "session_thumbnail",
 		"dock_accessory", "primary_monitor", "reverse_mouse_wheel", "performance_monitoring", "performance_overlay_styles", "window_geometry", "screen_refresh", "screen_refresh_modes",
-		"clipboard_transfer_v1"
+		"clipboard_transfer_v1", "clipboard_hold_v1"
 	};
 	// The nonconnecting query and the live handshake must advertise the same features.
 	bool addCapabilities(WINPR_JSON* message)
@@ -158,6 +158,18 @@ namespace
 	void text(WINPR_JSON* obj, const char* key, const char* value)
 	{
 		std::ignore = WINPR_JSON_AddStringToObject(obj, key, value ? value : "");
+	}
+	/* A whole number of at least minimum that a JSON number represents exactly. */
+	bool integer(WINPR_JSON* json, double minimum, uint64_t& result)
+	{
+		if (!json || !WINPR_JSON_IsNumber(json))
+			return false;
+		const auto value = WINPR_JSON_GetNumberValue(json);
+		if (!std::isfinite(value) || value < minimum || value > 9007199254740991.0 ||
+		    std::floor(value) != value)
+			return false;
+		result = static_cast<uint64_t>(value);
+		return true;
 	}
 	void number(WINPR_JSON* obj, const char* key, double value)
 	{
@@ -485,7 +497,8 @@ bool SdlLauncher::receive(Json event)
 		_focus = true;
 		return true;
 	}
-	if (type == "clipboard_receive" || type == "clipboard_cancel")
+	if (type == "clipboard_receive" || type == "clipboard_cancel" || type == "clipboard_hold" ||
+	    type == "clipboard_release")
 	{
 		// Malformed clipboard commands are ignored: they cannot alter the session.
 		const auto request = item(event.get(), "requestId");
@@ -499,13 +512,33 @@ bool SdlLauncher::receive(Json event)
 				_clipboardHandler->cancelClipboardFiles(id);
 			return true;
 		}
-		const auto destination = item(event.get(), "clipboardDestination");
-		const auto offer = item(event.get(), "clipboardOffer");
-		const auto value = WINPR_JSON_GetNumberValue(offer);
-		if (!_clipboardTransfers || !_clipboardHandler || !_connected || _cancelled || _terminal ||
-		    !WINPR_JSON_IsString(destination) || !WINPR_JSON_IsNumber(offer) ||
-		    !std::isfinite(value) || value < 1 || value > 9007199254740991.0 ||
-		    std::floor(value) != value)
+		if (type == "clipboard_release")
+		{
+			if (_clipboardHandler)
+				_clipboardHandler->releaseClipboardFiles(id);
+			return true;
+		}
+		const bool available = _clipboardTransfers && _clipboardHandler && _connected &&
+		                       !_cancelled && !_terminal;
+		uint64_t offer = 0;
+		const bool validOffer = integer(item(event.get(), "clipboardOffer"), 1, offer);
+		if (type == "clipboard_hold")
+		{
+			if (available && validOffer)
+				_clipboardHandler->holdClipboardFiles(id, offer);
+			else
+				std::ignore = sendClipboardListingFailure(id, SdlClipFailure::Unavailable);
+			return true;
+		}
+		const bool destination = WINPR_JSON_IsString(item(event.get(), "clipboardDestination"));
+		const auto hold = item(event.get(), "clipboardHold");
+		const auto holdId = str(event.get(), "clipboardHold");
+		uint64_t entry = 0;
+		const bool valid =
+		    hold ? (WINPR_JSON_IsString(hold) && !holdId.empty() && holdId.size() <= 128 &&
+		            integer(item(event.get(), "clipboardEntry"), 0, entry))
+		         : validOffer;
+		if (!available || !destination || !valid)
 		{
 			SdlClipProgress failed;
 			failed.sequence = 1;
@@ -514,8 +547,11 @@ bool SdlLauncher::receive(Json event)
 			std::ignore = sendClipboardTransfer(id, failed);
 			return true;
 		}
-		_clipboardHandler->receiveClipboardFiles(id, str(event.get(), "clipboardDestination"),
-		                                         static_cast<uint64_t>(value));
+		const auto path = str(event.get(), "clipboardDestination");
+		if (hold)
+			_clipboardHandler->receiveHeldClipboardFile(id, path, holdId, entry);
+		else
+			_clipboardHandler->receiveClipboardFiles(id, path, offer);
 		return true;
 	}
 	if (type == "close_response")
@@ -661,6 +697,52 @@ bool SdlLauncher::sendClipboardTransfer(const std::string& requestId,
 	}
 	if (progress.phase == SdlClipPhase::Failed)
 		text(transfer, "failure", sdlClipFailureName(progress.failure));
+	return send(std::move(event));
+}
+bool SdlLauncher::sendClipboardListing(const std::string& holdId, const SdlClipFileList& list)
+{
+	// Several bounded frames: one frame per copy could exceed the protocol limit.
+	size_t offset = 0;
+	do
+	{
+		auto event = message("clipboard_listing");
+		if (!event)
+			return false;
+		text(event.get(), "requestId", holdId.c_str());
+		number(event.get(), "clipboardEntryCount", static_cast<double>(list.files.size()));
+		number(event.get(), "clipboardEntryOffset", static_cast<double>(offset));
+		auto entries = WINPR_JSON_AddArrayToObject(event.get(), "clipboardEntries");
+		if (!entries)
+			return false;
+		const auto end = std::min(list.files.size(), offset + clipboardListingPage);
+		for (; offset < end; offset++)
+		{
+			const auto& file = list.files[offset];
+			Json entry(WINPR_JSON_CreateObject(), WINPR_JSON_Delete);
+			if (!entry)
+				return false;
+			text(entry.get(), "path", file.path.c_str());
+			boolean(entry.get(), "directory", file.directory);
+			if (file.size)
+				number(entry.get(), "size", static_cast<double>(*file.size));
+			if (file.modified)
+				number(entry.get(), "modified", static_cast<double>(*file.modified));
+			if (!WINPR_JSON_AddItemToArray(entries, entry.get()))
+				return false;
+			std::ignore = entry.release();
+		}
+		if (!send(std::move(event)))
+			return false;
+	} while (offset < list.files.size());
+	return true;
+}
+bool SdlLauncher::sendClipboardListingFailure(const std::string& holdId, SdlClipFailure failure)
+{
+	auto event = message("clipboard_listing");
+	if (!event)
+		return false;
+	text(event.get(), "requestId", holdId.c_str());
+	text(event.get(), "clipboardFailure", sdlClipFailureName(failure));
 	return send(std::move(event));
 }
 SdlLauncher::Json SdlLauncher::request(Json event, const char* responseType)

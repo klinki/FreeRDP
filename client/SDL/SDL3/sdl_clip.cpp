@@ -253,6 +253,10 @@ namespace
 	constexpr UINT32 receiveTimeoutMs = 120000;
 	constexpr size_t refusedReadRetries = 3;
 	constexpr DWORD refusedReadDelayMs = 500;
+	/* The launcher keeps the current offer and, while Finder still reads them, older ones. */
+	constexpr size_t heldOfferLimit = 8;
+	/* Keeps a listing well below the launcher's outbound queue limit. */
+	constexpr size_t heldEntryLimit = 4096;
 
 	void reportTransfer(const std::string& requestId, const SdlClipProgress& progress)
 	{
@@ -404,28 +408,88 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		if (_thread.joinable())
 			_thread.join();
 
-		std::optional<SdlClipFileList> list;
 		CliprdrFileContext* file = nullptr;
-		{
-			std::scoped_lock clipLock(_clip._lock);
-			if (_clip._ctx && _clip._offer_list && (_clip._offer_generation == offer))
-				list = _clip._offer_list;
-			file = _clip._file;
-		}
+		auto list = currentOffer(offer, file);
 		if (!list || !file || !_wake)
 		{
 			reportFailure(requestId, SdlClipFailure::SourceChanged);
 			return;
 		}
+		start(requestId, destination, file, offer, std::move(*list), nullptr);
+	}
 
-		_requestId = requestId;
-		_cancelled = false;
-		_disconnected = false;
-		_running = true;
-		std::ignore = ResetEvent(_wake);
-		_thread = std::thread([this, file, offer, destination, requestId,
-		                       files = std::move(*list)]() mutable
-		                      { run(file, offer, destination, std::move(files), requestId); });
+	void receiveHeldClipboardFile(const std::string& requestId, const std::string& destination,
+	                              const std::string& holdId, uint64_t entry) override
+	{
+		std::lock_guard lock(_mutex);
+		if (_running)
+		{
+			reportFailure(requestId, SdlClipFailure::Busy);
+			return;
+		}
+		if (_thread.joinable())
+			_thread.join();
+
+		const auto hold = _holds.find(holdId);
+		if ((hold == _holds.end()) || !_wake)
+		{
+			reportFailure(requestId, SdlClipFailure::SourceChanged);
+			return;
+		}
+		auto list = hold->second->list.single(entry);
+		if (!list)
+		{
+			reportFailure(requestId, SdlClipFailure::Unavailable);
+			return;
+		}
+		start(requestId, destination, hold->second->file, hold->second->offer, std::move(*list),
+		      hold->second);
+	}
+
+	void holdClipboardFiles(const std::string& holdId, uint64_t offer) override
+	{
+		std::lock_guard lock(_mutex);
+		auto bridge = SdlLauncher::active();
+		if (!bridge)
+			return;
+		if ((_holds.count(holdId) > 0) || (_holds.size() >= heldOfferLimit))
+		{
+			std::ignore = bridge->sendClipboardListingFailure(holdId, SdlClipFailure::Busy);
+			return;
+		}
+		CliprdrFileContext* file = nullptr;
+		auto list = currentOffer(offer, file);
+		if (!list || !file)
+		{
+			std::ignore =
+			    bridge->sendClipboardListingFailure(holdId, SdlClipFailure::SourceChanged);
+			return;
+		}
+		if (list->files.size() > heldEntryLimit)
+		{
+			std::ignore = bridge->sendClipboardListingFailure(holdId, SdlClipFailure::Unavailable);
+			return;
+		}
+
+		auto hold = std::make_shared<Hold>(file, offer, std::move(*list));
+		/* A lock applies to whatever the server holds when it arrives, so the remote
+		 * clipboard must still be the offer that was requested. */
+		if (_clip._offer_generation != offer)
+		{
+			std::ignore =
+			    bridge->sendClipboardListingFailure(holdId, SdlClipFailure::SourceChanged);
+			return;
+		}
+		_holds.emplace(holdId, hold);
+		if (!bridge->sendClipboardListing(holdId, hold->list))
+			_holds.erase(holdId);
+	}
+
+	/* A running receive of the hold finishes first: it shares the hold. */
+	void releaseClipboardFiles(const std::string& holdId) override
+	{
+		std::lock_guard lock(_mutex);
+		_holds.erase(holdId);
 	}
 
 	void cancelClipboardFiles(const std::string& requestId) override
@@ -449,6 +513,10 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 				_disconnected = true;
 				std::ignore = SetEvent(_wake);
 			}
+			/* The server drops its locks with the channel. */
+			for (auto& entry : _holds)
+				entry.second->abandon();
+			_holds.clear();
 			thread = std::move(_thread);
 		}
 		if (thread.joinable())
@@ -456,17 +524,74 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 	}
 
   private:
-	void run(CliprdrFileContext* file, std::uint64_t offer, const std::string& destination,
-	         SdlClipFileList list, const std::string& requestId)
+	/* An offer the server keeps readable, with a lock when it supports one. */
+	struct Hold
 	{
+		Hold(CliprdrFileContext* context, std::uint64_t generation, SdlClipFileList files)
+		    : file(context), offer(generation), list(std::move(files))
+		{
+			UINT32 clipDataId = 0;
+			if (cliprdr_file_context_lock_remote_data(file, &clipDataId))
+				lock = clipDataId;
+		}
+		~Hold()
+		{
+			if (lock && !_abandoned)
+				cliprdr_file_context_unlock_remote_data(file, *lock);
+		}
+		Hold(const Hold&) = delete;
+		Hold& operator=(const Hold&) = delete;
+
+		void abandon()
+		{
+			_abandoned = true;
+		}
+
+		CliprdrFileContext* file;
+		std::uint64_t offer;
+		SdlClipFileList list;
 		std::optional<UINT32> lock;
+
+	  private:
+		std::atomic<bool> _abandoned{ false };
+	};
+
+	[[nodiscard]] std::optional<SdlClipFileList> currentOffer(std::uint64_t offer,
+	                                                          CliprdrFileContext*& file)
+	{
+		std::scoped_lock clipLock(_clip._lock);
+		file = _clip._file;
+		if (!_clip._ctx || !_clip._offer_list || (_clip._offer_generation != offer))
+			return std::nullopt;
+		return _clip._offer_list;
+	}
+
+	/* Caller holds _mutex and has joined the previous worker. */
+	void start(const std::string& requestId, const std::string& destination,
+	           CliprdrFileContext* file, std::uint64_t offer, SdlClipFileList list,
+	           std::shared_ptr<Hold> hold)
+	{
+		_requestId = requestId;
+		_cancelled = false;
+		_disconnected = false;
+		_running = true;
+		std::ignore = ResetEvent(_wake);
+		_thread = std::thread(
+		    [this, file, offer, destination, requestId, files = std::move(list),
+		     held = std::move(hold)]() mutable
+		    { run(file, offer, destination, std::move(files), requestId, std::move(held)); });
+	}
+
+	void run(CliprdrFileContext* file, std::uint64_t offer, const std::string& destination,
+	         SdlClipFileList list, const std::string& requestId, std::shared_ptr<Hold> hold)
+	{
+		std::optional<UINT32> lock = hold ? hold->lock : std::nullopt;
 		UINT32 clipDataId = 0;
-		if (cliprdr_file_context_lock_remote_data(file, &clipDataId))
+		if (!hold && cliprdr_file_context_lock_remote_data(file, &clipDataId))
 			lock = clipDataId;
 
-		/* A lock applies to whatever the server holds when it arrives, so the remote
-		 * clipboard must still be the offer that was requested. */
-		if (_clip._offer_generation != offer)
+		/* As for a hold: a new lock must have caught the requested offer. */
+		if (!hold && (_clip._offer_generation != offer))
 			reportFailure(requestId, SdlClipFailure::SourceChanged);
 		else
 		{
@@ -484,10 +609,13 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 			                                                : "");
 		}
 
-		if (lock && !_disconnected)
+		if (!hold && lock && !_disconnected)
 			cliprdr_file_context_unlock_remote_data(file, *lock);
 
 		std::lock_guard guard(_mutex);
+		if (_disconnected && hold)
+			hold->abandon();
+		hold.reset(); /* may unlock */
 		_running = false;
 	}
 
@@ -496,6 +624,7 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 	std::mutex _mutex;
 	std::thread _thread;
 	std::string _requestId;
+	std::map<std::string, std::shared_ptr<Hold>> _holds;
 	bool _running = false;
 	std::atomic<bool> _cancelled{ false };
 	std::atomic<bool> _disconnected{ false };
@@ -786,6 +915,21 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		WLog_Print(_log, WLOG_DEBUG, "ignoring stale local clipboard update");
 		return true;
 	}
+
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+	/* The launcher offers remote files to macOS applications itself. Announcing them would
+	 * replace the clipboard they come from. A new channel still needs a format list. */
+	if (auto bridge = SdlLauncher::active();
+	    bridge && bridge->clipboardTransfersEnabled() && SdlLauncher::pasteboardHoldsRemoteFiles())
+	{
+		if (!ev.owner)
+		{
+			_last_timestamp = ev.timestamp;
+			return true;
+		}
+		nformats = 0;
+	}
+#endif
 
 	{
 		ClipboardLockGuard systemlock(_system);

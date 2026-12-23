@@ -335,6 +335,38 @@ files already completed. Channel teardown, including automatic reconnect, ends
 the receive as `disconnected` and joins the worker before the channel context is
 released.
 
+### Holding an offer
+
+A client advertising `clipboard_hold_v1` lets a launcher that opted in with
+`start.clipboardTransfers` keep one offer readable and fetch its files one by one,
+for example to serve them to macOS applications.
+
+`clipboard_hold` carries a string `requestId` of at most 128 characters, which names
+the hold, and the `clipboardOffer` to keep. The client locks the remote clipboard data
+when the server supports it, so the files stay readable after a later Windows copy.
+It answers with one or more `clipboard_listing` events with the same `requestId`:
+
+| Field | Meaning |
+| --- | --- |
+| `clipboardEntryCount` | Entries of the whole listing |
+| `clipboardEntryOffset` | Index of the first entry in this event |
+| `clipboardEntries` | At most 256 objects with `path` ('/' separated and relative), `directory`, and `size` and `modified` (Unix seconds) when known |
+| `clipboardFailure` | Instead of the other fields: `sourceChanged` for an outdated offer, `busy` for a hold that exists or more than 8 holds, `unavailable` otherwise, including offers of more than 4096 entries |
+
+`clipboard_receive` with `clipboardHold` and `clipboardEntry`, the index of a regular
+file in the listing, instead of `clipboardOffer` receives that one file under its base
+name into `clipboardDestination`. Progress, cancellation, failures and the limit of one
+receive at a time are the same as for a whole offer. A malformed hold is refused and
+never receives the whole offer.
+
+`clipboard_release` with the hold's `requestId` ends it. A receive that is running
+finishes first. Holds do not survive a disconnect or an automatic reconnect: a later
+receive then fails with `sourceChanged`.
+
+A launcher that puts remote files on the macOS pasteboard adds the pasteboard type
+`app.sheltie.remote-files`. The client does not announce such a pasteboard to the
+server, which would replace the clipboard the files come from.
+
 `TestSDLClipTransfer` covers name validation, the Finder size limit, collisions,
 nested folders, cancellation, failures and destination checks with a simulated
 server. `TestSDLLauncherTransport` covers the opt-in, malformed commands and the

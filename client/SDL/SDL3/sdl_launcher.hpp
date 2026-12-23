@@ -28,6 +28,13 @@ class SdlClipboardTransferHandler
 	virtual void receiveClipboardFiles(const std::string& requestId,
 	                                   const std::string& destination, uint64_t offer) = 0;
 	virtual void cancelClipboardFiles(const std::string& requestId) = 0;
+	/* Keeps an offer readable until it is released and lists its files. */
+	virtual void holdClipboardFiles(const std::string& holdId, uint64_t offer) = 0;
+	virtual void releaseClipboardFiles(const std::string& holdId) = 0;
+	/* Receives one regular file of a held offer. */
+	virtual void receiveHeldClipboardFile(const std::string& requestId,
+	                                      const std::string& destination,
+	                                      const std::string& holdId, uint64_t entry) = 0;
 };
 
 class SdlLauncher
@@ -89,6 +96,12 @@ class SdlLauncher
 	// The remote clipboard's current file offer; offer 0 means it holds no files.
 	bool sendClipboardFiles(uint64_t offer, const SdlClipFileList* list, bool inFinder);
 	bool sendClipboardTransfer(const std::string& requestId, const SdlClipProgress& progress);
+	// Answers clipboard_hold (clipboard_hold_v1): the held files, or why they cannot be held.
+	static constexpr size_t clipboardListingPage = 256;
+	bool sendClipboardListing(const std::string& holdId, const SdlClipFileList& list);
+	bool sendClipboardListingFailure(const std::string& holdId, SdlClipFailure failure);
+	// Whether the launcher put the remote files on the macOS pasteboard. SDL main thread only.
+	static bool pasteboardHoldsRemoteFiles();
 	// Composing RDP thread only, after the completed BGRA frame's writes finish.
 	bool captureThumbnail(const BYTE* bgra, UINT32 width, UINT32 height, UINT32 stride);
 	static bool isAuthenticationError(UINT32 error);
