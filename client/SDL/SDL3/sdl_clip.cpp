@@ -399,14 +399,12 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 	void receiveClipboardFiles(const std::string& requestId, const std::string& destination,
 	                           uint64_t offer) override
 	{
-		std::lock_guard lock(_mutex);
-		if (_running)
+		std::unique_lock lock(_mutex);
+		if (!idle(lock))
 		{
 			reportFailure(requestId, SdlClipFailure::Busy);
 			return;
 		}
-		if (_thread.joinable())
-			_thread.join();
 
 		CliprdrFileContext* file = nullptr;
 		auto list = currentOffer(offer, file);
@@ -421,14 +419,12 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 	void receiveHeldClipboardFile(const std::string& requestId, const std::string& destination,
 	                              const std::string& holdId, uint64_t entry) override
 	{
-		std::lock_guard lock(_mutex);
-		if (_running)
+		std::unique_lock lock(_mutex);
+		if (!idle(lock))
 		{
 			reportFailure(requestId, SdlClipFailure::Busy);
 			return;
 		}
-		if (_thread.joinable())
-			_thread.join();
 
 		const auto hold = _holds.find(holdId);
 		if ((hold == _holds.end()) || !_wake)
@@ -566,6 +562,22 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		return _clip._offer_list;
 	}
 
+	/* Joins an ended worker. The launcher may ask for the next file as soon as it sees the
+	 * end of the previous one, just before the worker has unwound. */
+	[[nodiscard]] bool idle(std::unique_lock<std::mutex>& lock)
+	{
+		if (_running && !_ended)
+			return false;
+		if (_thread.joinable())
+		{
+			auto thread = std::move(_thread);
+			lock.unlock();
+			thread.join();
+			lock.lock();
+		}
+		return !_running;
+	}
+
 	/* Caller holds _mutex and has joined the previous worker. */
 	void start(const std::string& requestId, const std::string& destination,
 	           CliprdrFileContext* file, std::uint64_t offer, SdlClipFileList list,
@@ -574,6 +586,7 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		_requestId = requestId;
 		_cancelled = false;
 		_disconnected = false;
+		_ended = false;
 		_running = true;
 		std::ignore = ResetEvent(_wake);
 		_thread = std::thread(
@@ -592,15 +605,22 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 
 		/* As for a hold: a new lock must have caught the requested offer. */
 		if (!hold && (_clip._offer_generation != offer))
+		{
+			_ended = true;
 			reportFailure(requestId, SdlClipFailure::SourceChanged);
+		}
 		else
 		{
 			CliprdrClipSource source(file, _wake, _cancelled, _disconnected,
 			                         _clip._offer_generation, offer, lock);
 			SdlClipTransfer transfer(
 			    std::move(list), SdlClipTransfer::openDestination(destination), source,
-			    [&requestId](const SdlClipProgress& progress)
-			    { reportTransfer(requestId, progress); },
+			    [this, &requestId](const SdlClipProgress& progress)
+			    {
+				    if (progress.terminal())
+					    _ended = true;
+				    reportTransfer(requestId, progress);
+			    },
 			    _cancelled);
 			const auto result = transfer.run();
 			WLog_Print(_clip._log, WLOG_INFO, "clipboard receive ended: %s %s",
@@ -626,6 +646,7 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 	std::string _requestId;
 	std::map<std::string, std::shared_ptr<Hold>> _holds;
 	bool _running = false;
+	std::atomic<bool> _ended{ false }; /* the running worker sent its terminal event */
 	std::atomic<bool> _cancelled{ false };
 	std::atomic<bool> _disconnected{ false };
 };
