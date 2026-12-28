@@ -412,12 +412,6 @@ static BOOL process_uri(wClipboard* clipboard, const char* uri, size_t uri_len)
 	name = parse_uri_to_local_file(uri, uri_len);
 	if (name)
 	{
-		/* macOS names folders with a trailing '/' (file:///Users/me/Folder/). Remove it, or
-		 * the file lookup fails and the folder gets an empty base name. */
-		size_t len = strlen(name);
-		while ((len > 1) && (name[len - 1] == '/'))
-			name[--len] = '\0';
-
 		WCHAR* wname = nullptr;
 		/*
 		 * Note that local file names are not actually guaranteed to be

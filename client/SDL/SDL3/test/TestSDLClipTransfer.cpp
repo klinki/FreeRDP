@@ -312,8 +312,24 @@ static void testSingleFile()
 	CHECK(!list.single(1)->totalBytes);
 }
 
+static void testFolderUris()
+{
+	const auto trim = [](std::string text)
+	{
+		text.resize(sdlTrimFolderUris(text.data(), text.size()));
+		return text;
+	};
+	CHECK(trim("file:///a/Folder%20b/\r\nfile:///a/c.txt\r\n") ==
+	      "file:///a/Folder%20b\r\nfile:///a/c.txt\r\n");
+	CHECK(trim("file:///a/b/") == "file:///a/b");
+	CHECK(trim("file:///\r\n") == "file:///\r\n");
+	CHECK(trim("/\n").size() <= 2);
+	CHECK(trim("").empty());
+}
+
 int main()
 {
+	testFolderUris();
 	testFileList();
 	testSingleFile();
 	testTransfer();

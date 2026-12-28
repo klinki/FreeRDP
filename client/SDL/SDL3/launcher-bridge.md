@@ -265,6 +265,11 @@ performed by these methods. Packet success is not proof of visual recovery.
 
 ## Clipboard files
 
+Everything in this section applies only when the launcher sets
+`start.clipboardTransfers`. Without it, and without a launcher, the client neither
+advertises `CB_CAN_LOCK_CLIPDATA` nor defers file offers: it reads the descriptors
+synchronously and puts every file offer on the pasteboard.
+
 The macOS SDL client requests remote file descriptors without waiting on the
 SDL event thread. Only after the channel response arrives does it publish
 native file URLs. A failed descriptor response is not retried through the
@@ -275,13 +280,13 @@ out no longer holds the slot, so a peer that never replies cannot disable the
 clipboard for the rest of the session. The window never waits on that request.
 
 Finder reads pasteboard files synchronously: a paste blocks the session window
-until every byte has arrived. Without the launcher, every file offer is still put
-on the pasteboard this way.
+until every byte has arrived.
 
 A Finder paste also locks the remote clipboard data when both sides support it;
 Windows refuses file reads without the lock once locking is negotiated. Mac
 files pasted in Windows stay readable after a later Mac copy for as long as
-Windows holds its lock on them.
+Windows holds its lock on them. Folders copied on the Mac are offered without the
+trailing `/` of their file URLs, which otherwise makes the folder lookup fail.
 
 ### Receiving files through the launcher
 
@@ -319,7 +324,7 @@ receive runs, and `unavailable` otherwise. `clipboard_cancel` with the same `req
 malformed clipboard commands are ignored and never end the session.
 
 A worker thread owned by the clipboard channel copies a snapshot of the offer's
-file list. On macOS the client advertises `CB_CAN_LOCK_CLIPDATA`, and when the
+file list. The client then advertises `CB_CAN_LOCK_CLIPDATA`, and when the
 server supports it too, the worker locks the remote clipboard data, so a later
 Windows copy does not interrupt the receive. A refused read is retried three
 times, half a second apart, because Windows can refuse the first reads under a

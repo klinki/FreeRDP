@@ -52,6 +52,10 @@ struct SdlClipFileList
 	[[nodiscard]] bool smallEnoughForFinder() const;
 };
 
+/** Removes the trailing '/' that macOS writes in folder URIs, or WinPR finds no such file.
+ * Edits a text/uri-list in place and returns its new size. */
+[[nodiscard]] std::size_t sdlTrimFolderUris(char* data, std::size_t size);
+
 enum class SdlClipPhase
 {
 	Preparing,

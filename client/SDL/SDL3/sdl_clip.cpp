@@ -725,6 +725,12 @@ bool sdlClip::init(CliprdrClientContext* clip)
 	ClipboardLockGuard systemlock(_system);
 	std::scoped_lock lock(_lock);
 	_ctx = clip;
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+	auto bridge = SdlLauncher::active();
+	_transfers = cliprdr_file_context_uses_native_pasteboard() && bridge &&
+	             bridge->clipboardTransfersEnabled();
+	cliprdr_file_context_set_data_locking(_file, _transfers);
+#endif
 	clip->custom = this;
 	_ctx->MonitorReady = sdlClip::MonitorReady;
 	_ctx->ServerCapabilities = sdlClip::ReceiveServerCapabilities;
@@ -769,7 +775,7 @@ bool sdlClip::uninit(CliprdrClientContext* clip)
 	_ctx = nullptr;
 	clip->custom = nullptr;
 	_server_requests.clear();
-	if (cliprdr_file_context_uses_native_pasteboard())
+	if (_transfers)
 	{
 		_request_queue = {};
 		_current_mimetypes.clear();
@@ -881,7 +887,7 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		for (const auto& m : mimes)
 			cmimes.push_back(m.c_str());
 
-		if (cliprdr_file_context_uses_native_pasteboard())
+		if (_transfers)
 		{
 			cliprdr_file_context_invalidate_native_offer();
 			/* Finder reads pasteboard files synchronously, which blocks this window for the
@@ -893,8 +899,7 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 			const bool haveList =
 			    !descriptors.empty() &&
 			    SdlClipFileList::parse(descriptors.data(), descriptors.size(), list);
-			if (auto bridge = SdlLauncher::active(); bridge && bridge->clipboardTransfersEnabled())
-				finder = haveList && list.smallEnoughForFinder();
+			finder = haveList && list.smallEnoughForFinder();
 #endif
 			const bool offered =
 			    finder && !descriptors.empty() &&
@@ -914,6 +919,11 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 			                            { return mime_is_file(mime); }),
 			             cmimes.end());
 		}
+		/* Server files need native clipboard items on some platforms (macOS), which only the
+		 * file context can offer. It requests the data with ClipDataCb like SDL does. */
+		else if (cliprdr_file_context_set_local_clipboard_data(_file, sdlClip::ClipDataCb, this,
+		                                                       cmimes.data(), cmimes.size()))
+			return true;
 
 		/* SDL copies the mime type strings */
 		return SDL_SetClipboardData(sdlClip::ClipDataCb, sdlClip::ClipCleanCb, this, cmimes.data(),
@@ -1134,7 +1144,7 @@ void sdlClip::clearServerFormats()
 		ClipboardLockGuard systemlock(_system);
 		std::scoped_lock lock(_lock);
 		_serverFormats.clear();
-		if (cliprdr_file_context_uses_native_pasteboard())
+		if (_transfers)
 		{
 			_file_offer.replace();
 			_current_mimetypes.clear();
@@ -1323,7 +1333,7 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 			else if (strcmp(format->formatName, s_type_FileGroupDescriptorW) == 0)
 			{
 				file = TRUE;
-				if (cliprdr_file_context_uses_native_pasteboard())
+				if (clipboard->_transfers)
 					nativeFileId = format->formatId;
 				else
 					text = TRUE;
@@ -1553,6 +1563,10 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 			sdldata = std::shared_ptr<void>(SDL_GetClipboardData(candidate.mime, &size), SDL_free);
 		if (!sdldata || (size > UINT32_MAX))
 			continue;
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+		if (_transfers && (formatId == fileFormatId))
+			size = sdlTrimFolderUris(static_cast<char*>(sdldata.get()), size);
+#endif
 
 		ClipboardLockGuard systemlock(_system);
 		std::scoped_lock lock(_lock);
@@ -1855,7 +1869,7 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 
 		/* Native builds publish files through the file context only. While an untagged
 		 * reply is outstanding, a new request would receive that reply instead. */
-		if (cliprdr_file_context_uses_native_pasteboard() &&
+		if (clip->_transfers &&
 		    (clip->_file_offer.waiting() || clip->_file_offer.pending() ||
 		     clip->_file_offer.lateReplyOutstanding(SdlFileOffer::Clock::now()) ||
 		     mime_is_file(mime_type) || (strcmp(mime_type, s_type_FileGroupDescriptorW) == 0)))
@@ -1925,7 +1939,7 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 			if (!clip->_request_queue.empty())
 			{
 				clip->_request_queue.pop();
-				if (cliprdr_file_context_uses_native_pasteboard())
+				if (clip->_transfers)
 				{
 					/* If a reply arrived as the wait expired, it already consumed
 					 * the wire slot. Otherwise its untagged reply must be drained. */

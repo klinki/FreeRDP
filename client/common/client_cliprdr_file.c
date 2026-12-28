@@ -197,6 +197,7 @@ struct cliprdr_file_context
 	 * the main thread and a launcher receive worker may each have one outstanding. */
 	CRITICAL_SECTION apple_lock;
 	BOOL apple_lock_initialized;
+	BOOL apple_data_locking;
 	UINT32 apple_stream_id;
 	UINT32 apple_clip_data_id;
 	struct
@@ -3054,12 +3055,12 @@ UINT32 cliprdr_file_context_current_flags(CliprdrFileContext* file)
 
 #if defined(WITH_CLIPRDR_FILE_APPLE)
 	/* Locking keeps a file copy running when either side's clipboard changes during it. */
-	return CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS | CB_HUGE_FILE_SUPPORT_ENABLED |
-	       CB_CAN_LOCK_CLIPDATA;
-#else
+	if (file->apple_data_locking)
+		return CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS |
+		       CB_HUGE_FILE_SUPPORT_ENABLED | CB_CAN_LOCK_CLIPDATA;
+#endif
 	return CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS |
 	       CB_HUGE_FILE_SUPPORT_ENABLED; // |	       CB_CAN_LOCK_CLIPDATA;
-#endif
 }
 
 BOOL cliprdr_file_context_set_locally_available(CliprdrFileContext* file, BOOL available)
@@ -3158,6 +3159,16 @@ UINT cliprdr_file_context_request_contents(CliprdrFileContext* file, UINT32 list
 #endif
 }
 
+void cliprdr_file_context_set_data_locking(CliprdrFileContext* file, BOOL enabled)
+{
+	WINPR_ASSERT(file);
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	file->apple_data_locking = enabled;
+#else
+	WINPR_UNUSED(enabled);
+#endif
+}
+
 BOOL cliprdr_file_context_lock_remote_data(CliprdrFileContext* file, UINT32* clipDataId)
 {
 	WINPR_ASSERT(file);
@@ -3165,6 +3176,7 @@ BOOL cliprdr_file_context_lock_remote_data(CliprdrFileContext* file, UINT32* cli
 #if defined(WITH_CLIPRDR_FILE_APPLE)
 	CliprdrClientContext* cliprdr = file->context;
 	if (!cliprdr || !cliprdr->ClientLockClipboardData || !file->apple_lock_initialized ||
+	    !file->apple_data_locking ||
 	    !(cliprdr_file_context_remote_get_flags(file) & CB_CAN_LOCK_CLIPDATA))
 		return FALSE;
 

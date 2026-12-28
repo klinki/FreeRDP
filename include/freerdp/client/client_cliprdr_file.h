@@ -147,8 +147,13 @@ extern "C"
 	    CliprdrFileContext* file, UINT32 listIndex, UINT32 flags, UINT64 offset, UINT32 size,
 	    const UINT32* clipDataId, HANDLE cancel, UINT32 timeout, BYTE** pdata, UINT32* plen);
 
+	/** Advertises clipboard data locking and allows cliprdr_file_context_lock_remote_data. Off
+	 * by default; call it before the client capabilities are sent. Only builds with native
+	 * pasteboard support implement it. */
+	FREERDP_API void cliprdr_file_context_set_data_locking(CliprdrFileContext* file, BOOL enabled);
+
 	/** Asks the server to keep the current file stream data until it is unlocked.
-	 * Returns FALSE when the server does not support locking. */
+	 * Returns FALSE when locking is off or the server does not support it. */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL cliprdr_file_context_lock_remote_data(CliprdrFileContext* file,
 	                                                       UINT32* clipDataId);

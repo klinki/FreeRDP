@@ -236,6 +236,28 @@ bool SdlClipFileList::parse(const std::uint8_t* data, std::size_t size, SdlClipF
 	return rc;
 }
 
+std::size_t sdlTrimFolderUris(char* data, std::size_t size)
+{
+	std::size_t out = 0;
+	std::size_t line = 0; /* start of the current line in the output */
+	for (std::size_t x = 0; x <= size; x++)
+	{
+		const bool end = (x == size) || (data[x] == '\r') || (data[x] == '\n') || (data[x] == '\0');
+		if (end)
+		{
+			/* Keep the root folder, file:/// */
+			if ((out > line + 1) && (data[out - 1] == '/') && (data[out - 2] != '/'))
+				out--;
+		}
+		if (x == size)
+			break;
+		data[out++] = data[x];
+		if (end)
+			line = out;
+	}
+	return out;
+}
+
 std::optional<SdlClipFileList> SdlClipFileList::single(std::size_t index) const
 {
 	if (index >= files.size() || files[index].directory)

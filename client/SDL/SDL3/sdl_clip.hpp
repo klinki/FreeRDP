@@ -175,6 +175,10 @@ class sdlClip
 	 * timeout also occupies the wire slot until its untagged response arrives
 	 * or SdlFileOffer::lateReplyLimit passes. */
 	SdlFileOffer _file_offer;
+	/* The launcher opted in to clipboard transfers: file offers wait for their descriptors and
+	 * the clipboard data is locked. Otherwise the file context offers files on its own. Set
+	 * when the channel opens. */
+	std::atomic<bool> _transfers{ false };
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
 	friend class SdlClipReceiver;
 	/* Stores and announces the file list of a published offer, unless superseded. */
