@@ -893,8 +893,7 @@ void rdpemt_free(rdpEmt* emt)
 	if (!emt)
 		return;
 
-	/* not InterlockedExchange: WinPR's reads the old value non-atomically */
-	InterlockedIncrement(&emt->stop);
+	(void)InterlockedExchange(&emt->stop, 1);
 	if (emt->thread)
 	{
 		(void)WaitForSingleObject(emt->thread, INFINITE);
@@ -981,16 +980,8 @@ UINT32 rdpemt_take_direct_bytes(rdpEmt* emt)
 {
 	WINPR_ASSERT(emt);
 
-	/* Not the lock: the main loop calls this on every pass. Swapped for 0 with compare-exchange,
-	 * WinPR's InterlockedExchange reads the old value non-atomically. */
-	LONG bytes = InterlockedCompareExchange(&emt->directBytes, 0, 0);
-	while (bytes != 0)
-	{
-		const LONG seen = InterlockedCompareExchange(&emt->directBytes, 0, bytes);
-		if (seen == bytes)
-			break;
-		bytes = seen;
-	}
+	/* Not the lock: the main loop calls this on every pass. */
+	const LONG bytes = InterlockedExchange(&emt->directBytes, 0);
 	/* The counter wraps when the main loop leaves more than 2 GiB untaken. The count stays right
 	 * modulo 2^32, like the UINT32 of a bandwidth measurement. */
 	return WINPR_CXX_COMPAT_CAST(UINT32, bytes);

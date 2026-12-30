@@ -337,8 +337,7 @@ static void multitransport_tunnel_event(void* custom, rdpEmt* emt, RDPEMT_EVENT 
 fail:
 	/* A lost event leaves the tunnel in an unknown state, the main loop ends the connection. */
 	mt_event_free(ev);
-	/* compare-exchange: WinPR's InterlockedExchange reads the old value non-atomically */
-	if (InterlockedCompareExchange(&multi->tunnelEventLost, 1, 0) == 0)
+	if (InterlockedExchange(&multi->tunnelEventLost, 1) == 0)
 		WLog_ERR(TAG, "out of memory, a UDP tunnel event was lost");
 	(void)SetEvent(multi->event);
 }
