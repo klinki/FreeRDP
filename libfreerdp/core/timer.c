@@ -18,6 +18,7 @@
  * limitations under the License.
  */
 
+#include <winpr/interlocked.h>
 #include <winpr/thread.h>
 #include <winpr/collections.h>
 
@@ -50,8 +51,8 @@ struct ALIGN64 freerdp_timer_s
 	HANDLE thread;
 	HANDLE event;
 	HANDLE mainevent;
-	size_t maxIdx;
-	bool running;
+	size_t maxIdx; /* guarded by the lock of entries */
+	LONG running;  /* accessed with Interlocked functions */
 };
 
 FreeRDP_TimerID freerdp_timer_add(rdpContext* context, uint64_t intervalNS,
@@ -76,6 +77,8 @@ FreeRDP_TimerID freerdp_timer_add(rdpContext* context, uint64_t intervalNS,
 		return false;
 
 	const uint64_t cur = winpr_GetTickCount64NS();
+
+	ArrayList_Lock(timer->entries);
 	const timer_entry_t entry = { .id = ++timer->maxIdx,
 		                          .intervallNS = intervalNS,
 		                          .nextRunTimeNS = cur + intervalNS,
@@ -84,7 +87,9 @@ FreeRDP_TimerID freerdp_timer_add(rdpContext* context, uint64_t intervalNS,
 		                          .context = context,
 		                          .mainloop = mainloop };
 
-	if (!ArrayList_Append(timer->entries, &entry))
+	const BOOL added = ArrayList_Append(timer->entries, &entry);
+	ArrayList_Unlock(timer->entries);
+	if (!added)
 		return 0;
 	(void)SetEvent(timer->event);
 	return entry.id;
@@ -202,7 +207,7 @@ static DWORD WINAPI timer_thread(LPVOID arg)
 	DWORD timeout = INFINITE;
 	HANDLE handles[2] = { utils_get_abort_event(timer->rdp), timer->event };
 
-	while (timer->running &&
+	while ((InterlockedCompareExchange(&timer->running, 0, 0) != 0) &&
 	       (WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, timeout) != WAIT_OBJECT_0))
 	{
 		(void)ResetEvent(timer->event);
@@ -234,7 +239,7 @@ void freerdp_timer_free(FreeRDPTimer* timer)
 	if (!timer)
 		return;
 
-	timer->running = false;
+	(void)InterlockedExchange(&timer->running, 0);
 	if (timer->event)
 		(void)SetEvent(timer->event);
 
@@ -292,7 +297,7 @@ FreeRDPTimer* freerdp_timer_new(rdpRdp* rdp)
 		goto fail;
 
 #if defined(FREERDP_TIMER_SUPPORTED)
-	timer->running = true;
+	(void)InterlockedExchange(&timer->running, 1);
 	timer->thread = CreateThread(nullptr, 0, timer_thread, timer, 0, nullptr);
 	if (!timer->thread)
 		goto fail;
