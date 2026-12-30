@@ -33,6 +33,7 @@ static UINT32 g_build = 0;
 static BOOL g_failHandshake = FALSE;
 static BOOL g_failStatus = FALSE;
 static size_t g_execCount = 0;
+static const char* g_execDirectory = nullptr;
 
 static UINT VCAPITYPE test_init_ex(LPVOID userParam, LPVOID clientContext,
                                    WINPR_ATTR_UNUSED LPVOID initHandle,
@@ -74,9 +75,10 @@ static UINT test_sysparam(WINPR_ATTR_UNUSED RailClientContext* context,
 }
 
 static UINT test_execute(WINPR_ATTR_UNUSED RailClientContext* context,
-                         WINPR_ATTR_UNUSED const RAIL_EXEC_ORDER* exec)
+                         const RAIL_EXEC_ORDER* exec)
 {
 	g_execCount++;
+	g_execDirectory = exec->RemoteApplicationWorkingDir;
 	return CHANNEL_RC_OK;
 }
 
@@ -178,6 +180,25 @@ int TestRailHandshake(int argc, char* argv[])
 		    (g_execCount != (g_failStatus ? 0 : 1)))
 			goto terminate;
 	}
+	g_failStatus = FALSE;
+	/* An app that is still running after a reconnect must not start again. */
+	g_eventCount = 0;
+	g_execCount = 0;
+	if ((client_rail_server_start_session(g_rail) != CHANNEL_RC_OK) || (g_eventCount != 1) ||
+	    (g_events[0] != TS_RAIL_ORDER_CLIENTSTATUS) || (g_execCount != 0))
+		goto terminate;
+	/* The app's own working directory wins over the one of the shell. */
+	if (!freerdp_settings_set_string(context->settings, FreeRDP_ShellWorkingDirectory, "shell"))
+		goto terminate;
+	g_eventCount = 0;
+	if ((client_rail_server_start_cmd(g_rail) != CHANNEL_RC_OK) || !g_execDirectory ||
+	    (strcmp(g_execDirectory, "shell") != 0) ||
+	    !freerdp_settings_set_string(context->settings, FreeRDP_RemoteApplicationWorkingDir, "app"))
+		goto terminate;
+	g_eventCount = 0;
+	if ((client_rail_server_start_cmd(g_rail) != CHANNEL_RC_OK) || !g_execDirectory ||
+	    (strcmp(g_execDirectory, "app") != 0))
+		goto terminate;
 	rc = 0;
 terminate:
 	if (g_initEvent)

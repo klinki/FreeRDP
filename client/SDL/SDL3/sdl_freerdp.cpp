@@ -185,6 +185,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 			if (auto bridge = SdlLauncher::active())
 			{
 				bridge->serviceFocus();
+				sdl->getRailChannelContext().serviceRemoteApps();
 				sdl->requestScreenRefreshModes(bridge->takeScreenRefreshRequests());
 				sdl->servicePerformance();
 			}
@@ -198,6 +199,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 				if (auto bridge = SdlLauncher::active())
 				{
 					bridge->serviceFocus();
+					sdl->getRailChannelContext().serviceRemoteApps();
 					sdl->requestScreenRefreshModes(bridge->takeScreenRefreshRequests());
 					sdl->servicePerformance();
 				}
@@ -916,7 +918,8 @@ int main(int argc, char* argv[])
 	if (bridge)
 	{
 		std::string error;
-		if (!bridge->applyTlsSecretsFile(settings, error))
+		if (!bridge->applyTlsSecretsFile(settings, error) ||
+		    !bridge->applyRemoteApp(settings, error))
 		{
 			bridge->setupFailed(error);
 			bridge.reset();

@@ -221,5 +221,29 @@ int main()
 	if (!expect(sdl_fullscreen_connect_monitors(tiny, { 66 }) && (tiny[0].height == 60),
 	            "an inset as tall as the display is ignored"))
 		return 1;
+	/* RemoteApp: usable areas as monitors. The display above loses 25 rows to its menu bar, the
+	 * laptop below 66 rows and the Dock at its side 120 columns. */
+	{
+		const std::vector<rdpMonitor> displays = { mon(0, 0, 2940, 1912),
+			                                       mon(0, -1080, 1920, 1080) };
+		std::vector<rdpMonitor> usable = { mon(0, 0, 2820, 1846), mon(0, -1080, 1920, 1055) };
+		if (!expect(sdl_remote_app_monitors(usable, displays) &&
+		                sdl_monitor_layout::valid(usable) && (usable[0].width == 2820) &&
+		                (usable[0].height == 1846) && (usable[1].width == 1920) &&
+		                (usable[1].height == 1055),
+		            "usable areas keep their sizes and stay adjacent"))
+			return 1;
+
+		std::vector<rdpMonitor> single = { mon(0, 0, 2820, 1846) };
+		if (!expect(sdl_remote_app_monitors(single, { mon(0, 0, 2940, 1912) }) &&
+		                at(single[0], 0, 0),
+		            "one usable area needs no neighbor"))
+			return 1;
+
+		std::vector<rdpMonitor> tiny = { mon(0, 0, 2940, 150) };
+		if (!expect(!sdl_remote_app_monitors(tiny, { mon(0, 0, 2940, 1912) }),
+		            "an area below the protocol's minimum is refused"))
+			return 1;
+	}
 	return 0;
 }

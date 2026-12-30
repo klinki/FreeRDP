@@ -426,6 +426,133 @@ namespace
 		require(listed.find("\"tls_keylog\"") == std::string::npos, "Unavailable TLS keylog advertised");
 #endif
 	}
+	void remoteAppOptions()
+	{
+		const auto start = [](Connection& c, const std::string& fields, std::string& error) {
+			c.command("start", ",\"arguments\":[],\"displaySelections\":[]" + fields);
+			std::vector<std::string> arguments;
+			const bool accepted = c.bridge->prepare(arguments, error);
+			require(arguments.empty(), "Remote app leaked into ordinary arguments");
+			return accepted;
+		};
+		std::string error;
+		{
+			Connection c;
+			auto* settings = c.rdp->context->settings;
+			require(start(c, "", error) && c.bridge->applyRemoteApp(settings, error) &&
+			            !freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode),
+			        "A desktop session turned into a remote app");
+			c.bridge->remoteAppRefused(3, 0);
+			c.bridge->ended(131, "Synthetic loss of a desktop session");
+			std::ignore = c.next(); // hello
+			require(getString(c.next().get(), "outcome") == "initial_failure",
+			        "A desktop session reported a refused app");
+		}
+		{
+			Connection c;
+			auto* settings = c.rdp->context->settings;
+			require(start(c,
+			              ",\"remoteApp\":{\"program\":\"||notepad\",\"arguments\":\"/p \\\"C:\\\\a, "
+			              "b.txt\\\"\",\"workingDirectory\":\"C:\\\\Users\"}",
+			              error) &&
+			            c.bridge->applyRemoteApp(settings, error),
+			        "Valid remote app rejected");
+			const auto is = [settings](FreeRDP_Settings_Keys_String key, const char* expected) {
+				const char* value = freerdp_settings_get_string(settings, key);
+				return value && strcmp(value, expected) == 0;
+			};
+			require(freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode) &&
+			            freerdp_settings_get_bool(settings, FreeRDP_Workarea) &&
+			            is(FreeRDP_RemoteApplicationProgram, "||notepad") &&
+			            is(FreeRDP_RemoteApplicationCmdLine, "/p \"C:\\a, b.txt\"") &&
+			            is(FreeRDP_RemoteApplicationWorkingDir, "C:\\Users"),
+			        "Remote app settings differ from the start command");
+			c.bridge->state("connected");
+			c.bridge->remoteAppRefused(3, 0x80070005);
+			c.bridge->ended(131, "Synthetic refusal");
+			std::ignore = c.next(); // hello
+			std::ignore = c.next(); // state
+			auto ended = c.next();
+			const auto value = [&ended](const char* key) {
+				return WINPR_JSON_GetNumberValue(
+				    WINPR_JSON_GetObjectItemCaseSensitive(ended.get(), key));
+			};
+			require(getString(ended.get(), "outcome") == "remote_app_refused" &&
+			            value("remoteAppResult") == 3 && value("remoteAppError") == 0x80070005,
+			        "Refused remote app lost its reason");
+		}
+		{
+			Connection c;
+			require(start(c, ",\"remoteApp\":{\"program\":\"||notepad\"}", error),
+			        "Remote app without arguments rejected");
+			c.bridge->remoteAppRefused(3, 0);
+			c.bridge->cancel();
+			c.bridge->ended(0, "Synthetic local close");
+			std::ignore = c.next(); // hello
+			require(getString(c.next().get(), "outcome") == "cancelled",
+			        "Closing the session was reported as a refused app");
+		}
+		{
+			// Further apps keep their order; requests for a session without an app end it.
+			Connection c;
+			require(start(c, ",\"remoteApp\":{\"program\":\"||notepad\"}", error),
+			        "Remote app rejected");
+			c.command("open_app", ",\"requestId\":\"one\",\"remoteApp\":{\"program\":\"||calc\","
+			                      "\"arguments\":\"1\",\"workingDirectory\":\"C:\\\\\"}");
+			c.command("open_app", ",\"requestId\":\"two\",\"remoteApp\":{\"program\":\"||word\"}");
+			std::vector<SdlLauncher::RemoteAppRequest> requests;
+			for (int i = 0; i < 200 && requests.size() < 2; i++)
+			{
+				for (auto& request : c.bridge->takeRemoteAppRequests())
+					requests.push_back(std::move(request));
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			require(requests.size() == 2 && requests[0].id == "one" &&
+			            requests[0].app.program == "||calc" && requests[0].app.arguments == "1" &&
+			            requests[0].app.workingDirectory == "C:\\" && requests[1].id == "two" &&
+			            requests[1].app.program == "||word",
+			        "Further apps were lost or changed");
+			c.bridge->remoteAppResult("two", 3, 21);
+			std::ignore = c.next(); // hello
+			auto result = c.next();
+			require(getString(result.get(), "type") == "remote_app_result" &&
+			            getString(result.get(), "requestId") == "two" &&
+			            WINPR_JSON_GetNumberValue(WINPR_JSON_GetObjectItemCaseSensitive(
+			                result.get(), "remoteAppResult")) == 3 &&
+			            WINPR_JSON_GetNumberValue(WINPR_JSON_GetObjectItemCaseSensitive(
+			                result.get(), "remoteAppError")) == 21 &&
+			            !c.bridge->cancelled(),
+			        "Result of a further app differs");
+		}
+		for (const bool desktop : { true, false })
+		{
+			Connection c;
+			require(start(c, desktop ? "" : ",\"remoteApp\":{\"program\":\"||notepad\"}", error),
+			        "Session rejected");
+			c.command("open_app", desktop
+			                          ? ",\"requestId\":\"one\",\"remoteApp\":{\"program\":\"||calc\"}"
+			                          : ",\"requestId\":\"one\",\"remoteApp\":{\"program\":\"\"}");
+			for (int i = 0; i < 200 && !c.bridge->cancelled(); i++)
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			require(c.bridge->cancelled(), "Invalid request for a further app accepted");
+		}
+		const std::string longPath(261, 'a'), longArguments(8001, 'a');
+		for (const auto& app :
+		     { std::string("null"), std::string("\"notepad\""), std::string("{}"),
+		       std::string("{\"program\":\"\"}"), std::string("{\"program\":7}"),
+		       std::string("{\"program\":\"a\\nb\"}"), "{\"program\":\"" + longPath + "\"}",
+		       std::string("{\"program\":\"a\",\"arguments\":[]}"),
+		       "{\"program\":\"a\",\"arguments\":\"" + longArguments + "\"}",
+		       "{\"program\":\"a\",\"workingDirectory\":\"" + longPath + "\"}" })
+		{
+			Connection c;
+			require(!start(c, ",\"remoteApp\":" + app, error), "Malformed remote app accepted");
+		}
+		Connection c;
+		c.command("start", ",\"arguments\":[\"/app:program:||notepad\"],\"displaySelections\":[]");
+		std::vector<std::string> arguments;
+		require(!c.bridge->prepare(arguments, error), "Remote app accepted as an ordinary argument");
+	}
 	void tlsSecretsOptions()
 	{
 		char directoryTemplate[] = "/private/tmp/freerdp-tls-keylog-XXXXXX";
@@ -708,6 +835,7 @@ int main()
 		handshakeCapabilities();
 		mouseWheelOptions();
 		tlsSecretsOptions();
+		remoteAppOptions();
 		promptAndStaleResponse();
 		concurrentPromptsAndCertificate();
 		malformedAndVersion();

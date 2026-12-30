@@ -194,6 +194,8 @@ int SdlContext::join()
 
 void SdlContext::cleanup()
 {
+	/* The windows own fonts and renderers, they must be gone before SDL shuts down. */
+	_rail.cleanup();
 	std::unique_lock lock(_critical);
 	_windows.clear();
 	_fullscreenState.clear();
@@ -1415,6 +1417,7 @@ bool SdlContext::detectDisplays()
 	}
 	std::map<SDL_DisplayID, rdpMonitor> current;
 	std::map<SDL_DisplayID, int> insets;
+	std::map<SDL_DisplayID, SDL_Rect> usable;
 	for (int i = 0; i < count; i++)
 	{
 		const auto monitor = SdlWindow::query(ids[i], false);
@@ -1425,12 +1428,16 @@ bool SdlContext::detectDisplays()
 		}
 		current.emplace(ids[i], monitor);
 		insets.emplace(ids[i], sdl_fullscreen_top_inset(ids[i]));
+		SDL_Rect area{};
+		if (SDL_GetDisplayUsableBounds(ids[i], &area) && (area.w > 0) && (area.h > 0))
+			usable.emplace(ids[i], area);
 	}
 	SDL_free(ids);
 	// Replace, rather than emplace into, the startup cache. Replugging can
 	// change both SDL IDs and backing dimensions; removed displays must vanish.
 	_displays = std::move(current);
 	_fullscreenTopInsets = std::move(insets);
+	_usableBounds = std::move(usable);
 
 	/* The logical bounds and the primary are read here, on the thread SDL display functions
 	 * must be called from; updateDisplayOffsets() also runs when the selection is set during
@@ -1554,6 +1561,22 @@ int SdlContext::fullscreenTopInset(SDL_DisplayID id) const
 void SdlContext::setFullscreenTopInset(SDL_DisplayID id, int pixels)
 {
 	_fullscreenTopInsets[id] = pixels;
+}
+
+SDL_Rect SdlContext::displayBounds(SDL_DisplayID id, bool usable) const
+{
+	const auto bounds = _displayBounds.find(id);
+	const auto area = _usableBounds.find(id);
+	if (usable && (area != _usableBounds.end()))
+		return area->second;
+	return (bounds != _displayBounds.end()) ? bounds->second : SDL_Rect{};
+}
+
+float SdlContext::pixelDensity(SDL_DisplayID id) const
+{
+	const auto& monitor = _displays.at(id);
+	const auto bounds = displayBounds(id, false);
+	return (bounds.w > 0) ? static_cast<float>(monitor.width) / static_cast<float>(bounds.w) : 0.0f;
 }
 
 std::pair<UINT32, UINT32> SdlContext::sessionCoreScale()
@@ -1689,7 +1712,8 @@ bool SdlContext::handleEvent(const SDL_MouseMotionEvent& ev)
 			_rail.completeLocalMoveIfPending();
 		return true;
 	}
-	if (_rail.enabled() && _rail.translateToServer(ev.windowID, copy.motion.x, copy.motion.y))
+	if (_rail.enabled() &&
+	    _rail.translateToServer(ev.windowID, copy.motion.x, copy.motion.y, ev.state != 0))
 	{
 		_lastMotion = { ev.windowID, { ev.x, ev.y }, { copy.motion.x, copy.motion.y } };
 		_rail.noteServerPointer(copy.motion.x, copy.motion.y);
@@ -2085,7 +2109,10 @@ bool SdlContext::handleEvent(const SDL_MouseButtonEvent& ev)
 		{
 			_lastRelease = { ev.windowID, ev.timestamp };
 		}
-		if (_rail.translateToServer(ev.windowID, copy.button.x, copy.button.y))
+		if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+			_rail.notePress(ev.windowID);
+		if (_rail.translateToServer(ev.windowID, copy.button.x, copy.button.y,
+		                            ev.type == SDL_EVENT_MOUSE_BUTTON_UP))
 		{
 			/* The window may have moved since the last motion: keep the server's position. */
 			if ((ev.windowID == _lastMotion.window) &&
@@ -2502,6 +2529,7 @@ bool SdlContext::handleEvent(const SDL_Event& ev)
 {
 	if ((ev.type >= SDL_EVENT_DISPLAY_FIRST) && (ev.type <= SDL_EVENT_DISPLAY_LAST))
 	{
+		_rail.noteDisplaysChanged();
 		const auto& dev = ev.display;
 		return handleEvent(dev);
 	}
@@ -3355,6 +3383,12 @@ bool SdlContext::setFullscreen(bool enter, bool forceOriginalDisplay)
 	if (!SDL_IsMainThread())
 		return sdl_push_user_event(SDL_EVENT_USER_WINDOW_FULLSCREEN, fullscreenEventWindow(0),
 		                           enter, forceOriginalDisplay);
+
+	/* The desktop windows of a RemoteApp session cover their displays without fullscreen and are
+	 * shown only while a logon dialog needs the user (drawToWindows). The request would reveal
+	 * them next to the app. */
+	if (freerdp_settings_get_bool(context()->settings, FreeRDP_RemoteApplicationMode))
+		return true;
 
 	/* Only record the request. The bar and each window's state change when
 	 * the windows report that they actually entered or left fullscreen. */

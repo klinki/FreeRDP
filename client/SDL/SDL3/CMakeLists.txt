@@ -62,6 +62,7 @@ set(SRCS
     sdl_context.cpp
     sdl_rail.hpp
     sdl_rail.cpp
+    sdl_rail_display_map.hpp
     sdl_rail_platform.hpp
     sdl_rail_platform.cpp
     sdl_rail_window.hpp
@@ -137,6 +138,8 @@ if(APPLE)
   # Measures the band macOS keeps above fullscreen content on notched displays.
   set(CMAKE_OBJCXX_STANDARD 17)
   list(APPEND SRCS sdl_fullscreen_inset.hpp sdl_fullscreen_inset_macos.mm)
+  # Keeps RemoteApp windows where the server puts them.
+  list(APPEND SRCS sdl_rail_macos.hpp sdl_rail_macos.mm)
   list(APPEND LIBS "-framework AppKit")
 else()
   list(APPEND SRCS sdl_fullscreen_inset.hpp)
@@ -257,6 +260,13 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
                         "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLInputMapping COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLInputMapping)
   set_property(TARGET TestSDLInputMapping PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  add_executable(TestSDLRailDisplayMap test/TestSDLRailDisplayMap.cpp)
+  target_link_libraries(TestSDLRailDisplayMap PRIVATE SDL3::Headers)
+  set_target_properties(TestSDLRailDisplayMap PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                        "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLRailDisplayMap COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLRailDisplayMap)
+  set_property(TARGET TestSDLRailDisplayMap PROPERTY FOLDER "FreeRDP/Client/Test")
 
   add_executable(TestSDLFullscreenState test/TestSDLFullscreenState.cpp)
   target_link_libraries(TestSDLFullscreenState PRIVATE SDL3::Headers)

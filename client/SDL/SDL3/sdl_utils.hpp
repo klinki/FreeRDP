@@ -113,6 +113,8 @@ namespace sdl::utils
 	/* True on the X11 backend. */
 	[[nodiscard]] bool isX11Driver();
 	[[nodiscard]] bool isWindowsDriver();
+	/* True on macOS. */
+	[[nodiscard]] bool isCocoaDriver();
 
 	[[nodiscard]] std::string windowTitle(const rdpSettings* settings);
 

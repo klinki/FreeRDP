@@ -21,7 +21,11 @@
 #include <cstdint>
 #include <map>
 #include <atomic>
+#include <memory>
 #include <mutex>
+#include <utility>
+#include <deque>
+#include <string>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -48,6 +52,9 @@ class SdlRail
 	explicit SdlRail(SdlContext* context);
 	~SdlRail();
 
+	/* Main thread, connection stopped: destroy all windows while SDL is still running. */
+	void cleanup();
+
 	SdlRail(const SdlRail&) = delete;
 	SdlRail(SdlRail&&) = delete;
 	SdlRail& operator=(const SdlRail&) = delete;
@@ -60,6 +67,11 @@ class SdlRail
 	{
 		return _enabled;
 	}
+
+#ifdef WITH_SDL_LAUNCHER_BRIDGE
+	/* Main thread: start the further apps the launcher asked for, once the session can. */
+	void serviceRemoteApps();
+#endif
 
 	/* Main thread: whether the desktop window may show; before the RemoteApp starts, only
 	 * for a logon dialog or a slow start. */
@@ -91,10 +103,18 @@ class SdlRail
 	void handleFocus(SDL_WindowID id, bool gained);
 	void handleDisplayChanged(SDL_WindowID id, SDL_DisplayID display);
 	void updateCoordinates();
+	/* How the monitors sent at connect relate to the local displays: server pixels per point, and
+	 * whether they are the usable areas or the whole displays. */
+	void setMonitorShape(float density, bool usable);
+	/* Main thread: the local displays changed, place the windows again. */
+	void noteDisplaysChanged();
 	/* Activate window on server if not already active. */
 	void ensureActive(SDL_WindowID id);
-	/* Rewrite window-local (x,y) to server-absolute; false if id is not a RAIL window. */
-	bool translateToServer(SDL_WindowID id, float& x, float& y);
+	/* Rewrite window-local (x,y) to server-absolute; false if id is not a RAIL window.
+	 * held: a button pressed in the window is still down, or goes up with this event. */
+	bool translateToServer(SDL_WindowID id, float& x, float& y, bool held = false);
+	/* A button goes down in the window: the server may start to drag it. */
+	void notePress(SDL_WindowID id);
 	void notePopupMoved(SDL_WindowID id);
 	/* Record position of last left button-down. */
 	void noteLeftPress(float x, float y)
@@ -162,6 +182,23 @@ class SdlRail
 	SDL_Point _displayShift = { 0, 0 }; /* local display minus server coordinates */
 	SDL_Point _localShift = { 0, 0 };   /* applied to local windows where positions work */
 	SDL_Point _inputOrigin = { 0, 0 };  /* top left of the remote desktop */
+	/* Main thread, caller holds _windowsLock: read the local displays for _displayMap. */
+	void updateDisplayMap();
+	/* Primary monitor (or its usable area) as sendWorkArea() expects it. */
+	[[nodiscard]] bool primaryRect(bool usable, SDL_Rect& rect) const;
+	std::vector<std::pair<SDL_DisplayID, SDL_Rect>> _serverMonitors; /* sent at connect */
+	float _monitorDensity = 1.0f;
+	bool _monitorsUsable = true;
+	std::shared_ptr<const SdlRailDisplayMap> _displayMap; /* nullptr: positions are pixels */
+	bool _displayMapStale = false;
+	/* Pointer position with positionsInPoints; caller holds _windowsLock. */
+	[[nodiscard]] SDL_FPoint pointerToServer(SdlRailWindow& window, const SDL_FPoint& pos,
+	                                         bool held);
+	struct
+	{
+		uint64_t id = 0;
+		SDL_Rect rect{};
+	} _press; /* the window of the last press and where it was; main thread */
 
 	/* --- RAIL server callbacks (static, dispatched to the instance) --- */
 	static UINT server_execute_result(RailClientContext* context,
@@ -216,6 +253,15 @@ class SdlRail
 	std::atomic<bool> _enabled = false;
 	bool _refreshSent = false; /* one full RefreshRect per connection, at first window realize */
 	std::atomic<bool> _appStarted = false;
+	/* The server started the app in this or an earlier connection of this client. */
+	std::atomic<bool> _appAccepted = false;
+	/* Apps started for the launcher whose result is still due, guarded by _windowsLock. */
+	struct PendingApp
+	{
+		std::string id; /* launcher request, empty for the app the session was opened with */
+		std::string program;
+	};
+	std::deque<PendingApp> _pendingApps;
 	/* The desktop window may show: RAIL started, a logon prompt, or the hold ran out. */
 	std::atomic<bool> _desktopReleased = false;
 	std::atomic<uint64_t> _desktopHoldUntil = 0; /* end of the logon desktop hold (ticks) */

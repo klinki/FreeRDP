@@ -17,10 +17,15 @@
  * limitations under the License.
  */
 #include "sdl_rail_platform.hpp"
+#if defined(__APPLE__)
+#include "sdl_rail_macos.hpp"
+#endif
 #include "sdl_utils.hpp"
 #include "sdl_wayland.hpp"
 #include "sdl_win32.hpp"
 #include "sdl_x11.hpp"
+
+#include <cmath>
 
 #include <freerdp/log.h>
 #include <freerdp/rail.h>
@@ -60,6 +65,13 @@ static RailPlatformCaps detectRailPlatformCaps()
 		caps.supportsRestack = true;
 		caps.band = RailBandMechanism::NativeFrame;
 		caps.drag = RailDragModel::ModalLoop;
+	}
+	else if (sdl::utils::isCocoaDriver())
+	{
+		/* macOS: always composited. The server runs the drag, the window follows its orders. */
+		caps.kind = RailPlatformKind::MacOS;
+		caps.positionsInPoints = true;
+		caps.maximizeByGeometry = true;
 	}
 	return caps;
 }
@@ -139,9 +151,42 @@ void railPlatformPrepareWindow(SDL_Window* window)
 			if (!sdl_win32_use_native_frame(window))
 				WLog_WARN(TAG, "native window frame not available");
 			break;
+#if defined(__APPLE__)
+		case RailPlatformKind::MacOS:
+			if (!sdl_rail_macos_keep_position(window))
+				WLog_WARN(TAG, "macOS may move a RemoteApp window away from its position");
+			break;
+#endif
 		default:
 			break;
 	}
+}
+
+bool railPlatformSetWindowBounds([[maybe_unused]] SDL_Window* window,
+                                 [[maybe_unused]] const SDL_Rect& bounds)
+{
+#if defined(__APPLE__)
+	if (railPlatformCaps().kind == RailPlatformKind::MacOS)
+		return sdl_rail_macos_place(window, bounds);
+#endif
+	return false;
+}
+
+bool railDisplayRect(SDL_DisplayID display, bool usable, SDL_Rect& rect)
+{
+	SDL_Rect bounds{};
+	if (!SDL_GetDisplayBounds(display, &bounds))
+		return false;
+	SDL_Rect area = bounds;
+	if (usable && !SDL_GetDisplayUsableBounds(display, &area))
+		return false;
+	const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(display);
+	const float density = (mode && (mode->pixel_density > 0.0f)) ? mode->pixel_density : 1.0f;
+	const auto scaled = [density](int points)
+	{ return static_cast<int>(std::lroundf(static_cast<float>(points) * density)); };
+	rect = { bounds.x + scaled(area.x - bounds.x), bounds.y + scaled(area.y - bounds.y),
+		     scaled(area.w), scaled(area.h) };
+	return true;
 }
 
 bool railPlatformSetWindowRect(SDL_Window* window, const SDL_Rect& rect)

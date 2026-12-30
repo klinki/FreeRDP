@@ -511,6 +511,11 @@ namespace sdl::utils
 		return isVideoDriver("windows");
 	}
 
+	bool isCocoaDriver()
+	{
+		return isVideoDriver("cocoa");
+	}
+
 	std::string windowTitle(const rdpSettings* settings)
 	{
 		const char* prefix = "FreeRDP:";

@@ -185,6 +185,11 @@ class SdlContext
 	[[nodiscard]] int fullscreenTopInset(SDL_DisplayID id) const;
 	/** Replaces a measured inset. Tests use it, since only real notched displays have one. */
 	void setFullscreenTopInset(SDL_DisplayID id, int pixels);
+	/** Bounds of a display in window coordinates, measured when displays are detected. usable:
+	 * only the part that the menu bar and the Dock leave free. */
+	[[nodiscard]] SDL_Rect displayBounds(SDL_DisplayID id, bool usable) const;
+	/** Pixels of a display per unit of its bounds, 0 if unknown. */
+	[[nodiscard]] float pixelDensity(SDL_DisplayID id) const;
 	/** The core data scale factors the session asked for, recorded before monitor detection
 	 * first derives them from a display, so later detections start from them again. */
 	[[nodiscard]] std::pair<UINT32, UINT32> sessionCoreScale();
@@ -398,6 +403,7 @@ class SdlContext
 	std::map<SDL_WindowID, SdlWindow> _windows;
 	std::map<SDL_DisplayID, std::pair<SDL_Rect, SDL_Rect>> _offsets;
 	std::map<SDL_DisplayID, SDL_Rect> _displayBounds;
+	std::map<SDL_DisplayID, SDL_Rect> _usableBounds;
 	SDL_DisplayID _primaryDisplay = 0;
 	/* Actual per-window fullscreen state, the bar's window, pin and visibility. */
 	SdlFullscreenState _fullscreenState;
