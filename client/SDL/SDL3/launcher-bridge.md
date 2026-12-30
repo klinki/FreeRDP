@@ -14,7 +14,7 @@ file, or any other argument exits nonzero with no stdout. In a bridge-enabled
 build it writes exactly one JSON object and a newline to stdout, then exits 0:
 
 ```json
-{"schemaVersion":1,"client":"sdl3","engineVersion":"3.31.2-dev0","bridgeProtocolVersion":1,"capabilities":["auth","certificate","focus","retry","display_uuid","per_monitor_scaling","dynamic_resolution","multimon","close_confirmation","session_thumbnail","dock_accessory","primary_monitor","reverse_mouse_wheel","performance_monitoring","performance_overlay_styles","tls_keylog"]}
+{"schemaVersion":1,"client":"sdl3","engineVersion":"3.31.2-dev0","bridgeProtocolVersion":1,"capabilities":["auth","certificate","focus","retry","display_uuid","per_monitor_scaling","dynamic_resolution","multimon","close_confirmation","session_thumbnail","dock_accessory","primary_monitor","reverse_mouse_wheel","performance_monitoring","performance_overlay_styles","window_geometry","screen_refresh","screen_refresh_modes","remote_app","tls_keylog"]}
 ```
 
 `engineVersion` is the build's actual `freerdp_get_version_string()` value. The
@@ -262,3 +262,49 @@ suppressed output stays suppressed. Combined redraw waits for successful resume.
 Requests and stage results log the mode without frame content or credentials.
 No decoder reset, codec change, remote input, or normal-session reconnect is
 performed by these methods. Packet success is not proof of visual recovery.
+
+## Remote apps
+
+A client advertising `remote_app` accepts an optional `start.remoteApp` object. It
+opens one Windows app in its own windows instead of the desktop (RemoteApp, the RAIL
+channel):
+
+| Field | Meaning |
+| --- | --- |
+| `program` | Required. A published alias such as `\|\|notepad`, or the path of a program that the server allows. At most 260 bytes. |
+| `arguments` | Optional command line, passed as one string. At most 8000 bytes. |
+| `workingDirectory` | Optional. At most 260 bytes. |
+
+Values are UTF-8 strings without control characters. Anything else rejects the start
+command. The object sets the same FreeRDP settings as `/app:program:` and is not
+split at commas. `arguments` still rejects the `/app` switches.
+
+If the server does not start the app, the client disconnects and `ended` has the
+outcome `remote_app_refused` with `remoteAppResult` (`execResult` of
+TS_RAIL_ORDER_EXEC_RESULT, for example 3 for an app that is not in the allow list)
+and `remoteAppError` (`rawResult`). Only sessions started with `remoteApp` report it.
+Closing the last window of the app lets the server sign out, which is
+`remote_logoff`. Close on an app window closes that window on the server and sends no
+`close_request`; Quit still does.
+
+Display selections, scale and automatic reconnect work as for a desktop.
+`window_geometry` is not reported and thumbnails show no app window, since the app
+is not drawn on the desktop.
+
+### Windows on macOS
+
+- The monitors sent to the server are the usable areas of the selected displays,
+  without the menu bar and the Dock, moved together so that they touch. Maximized
+  windows and menus therefore stay clear of both.
+- All monitors use the pixel density and scale of the sharpest selected display.
+  Windows draws the session at one scale, so a window keeps its size when it moves to
+  another display. On a display with a lower density it is drawn smaller by the GPU.
+- `SdlRailDisplayMap` converts between points and server pixels for each display. The
+  server moves and maximizes the windows; the client places them exactly there
+  (`sdl_rail_macos.mm`), also where AppKit would move them below a menu bar or onto
+  one display.
+- A window that was already minimized when the session connects is restored, because
+  macOS shows no Dock tile for a window that was never open.
+
+`TestSDLRailDisplayMap` and `TestSDLMonitorLayout` cover the conversion and the
+monitor layout without a display.

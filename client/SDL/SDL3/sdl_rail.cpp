@@ -36,6 +36,9 @@
 
 #include "sdl_rail.hpp"
 #include "sdl_context.hpp"
+#ifdef WITH_SDL_LAUNCHER_BRIDGE
+#include "sdl_launcher.hpp"
+#endif
 #include "sdl_rail_display_map.hpp"
 #include "sdl_rail_platform.hpp"
 #include "sdl_types.hpp"
@@ -1129,6 +1132,10 @@ UINT SdlRail::server_execute_result(RailClientContext* context,
 	{
 		WLog_ERR(TAG, "RAIL exec error: execResult=0x%04" PRIx16 " rawResult=0x%08" PRIx32,
 		         execResult->execResult, execResult->rawResult);
+#ifdef WITH_SDL_LAUNCHER_BRIDGE
+		if (auto* launcher = SdlLauncher::active())
+			launcher->remoteAppRefused(execResult->execResult, execResult->rawResult);
+#endif
 		freerdp_abort_connect_context(rail->_context->context());
 	}
 	else

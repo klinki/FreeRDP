@@ -44,7 +44,8 @@ namespace
 	constexpr const char* bridgeCapabilities[] = {
 		"auth", "certificate", "focus", "retry", "display_uuid", "per_monitor_scaling",
 		"dynamic_resolution", "multimon", "close_confirmation", "session_thumbnail",
-		"dock_accessory", "primary_monitor", "reverse_mouse_wheel", "performance_monitoring", "performance_overlay_styles", "window_geometry", "screen_refresh", "screen_refresh_modes"
+		"dock_accessory", "primary_monitor", "reverse_mouse_wheel", "performance_monitoring", "performance_overlay_styles", "window_geometry", "screen_refresh", "screen_refresh_modes",
+		"remote_app"
 	};
 	// The nonconnecting query and the live handshake must advertise the same features.
 	bool addCapabilities(WINPR_JSON* message)
@@ -180,6 +181,23 @@ namespace
 		free(fingerprint);
 		freerdp_certificate_free(cert);
 		return result;
+	}
+	// Limits of TS_RAIL_ORDER_EXEC (MS-RDPERP 2.2.2.3.1) in UTF-16 bytes: 520 for the program and
+	// the working directory, 16000 for the arguments. A UTF-8 byte makes at most one unit.
+	constexpr size_t remoteAppPathLength = 260;
+	constexpr size_t remoteAppArgumentsLength = 8000;
+	bool remoteAppText(WINPR_JSON* object, const char* key, size_t limit, std::string& value)
+	{
+		const auto entry = item(object, key);
+		if (!entry)
+			return true;
+		const auto entryText = WINPR_JSON_IsString(entry) ? WINPR_JSON_GetStringValue(entry) : nullptr;
+		if (!entryText)
+			return false;
+		value = entryText;
+		return value.size() <= limit &&
+		       std::none_of(value.begin(), value.end(),
+		                    [](unsigned char c) { return c < 0x20 || c == 0x7F; });
 	}
 	// Password and bridge overrides are never accepted as FreeRDP arguments in managed mode.
 	bool allowedArgument(const std::string& value)
@@ -854,6 +872,21 @@ bool SdlLauncher::prepare(std::vector<std::string>& arguments, std::string& erro
 		}
 		_tlsSecretsFile = path;
 	}
+	if (const auto app = item(start.get(), "remoteApp"))
+	{
+		RemoteApp remoteApp;
+		if (!WINPR_JSON_IsObject(app) ||
+		    !remoteAppText(app, "program", remoteAppPathLength, remoteApp.program) ||
+		    !remoteAppText(app, "arguments", remoteAppArgumentsLength, remoteApp.arguments) ||
+		    !remoteAppText(app, "workingDirectory", remoteAppPathLength,
+		                   remoteApp.workingDirectory) ||
+		    remoteApp.program.empty())
+		{
+			error = "Invalid remote app";
+			return false;
+		}
+		_remoteApp = std::move(remoteApp);
+	}
 	for (size_t i = 0; i < WINPR_JSON_GetArraySize(args); i++)
 	{
 		auto value = WINPR_JSON_GetStringValue(WINPR_JSON_GetArrayItem(args, i));
@@ -952,6 +985,35 @@ bool SdlLauncher::applyTlsSecretsFile(rdpSettings* settings, std::string& error)
 		return false;
 	}
 	return true;
+}
+bool SdlLauncher::applyRemoteApp(rdpSettings* settings, std::string& error) const
+{
+	if (!_remoteApp)
+		return true;
+	const auto optional = [](const std::string& value)
+	{ return value.empty() ? nullptr : value.c_str(); };
+	// The same settings as /app:program: on the command line.
+	bool rc = freerdp_settings_set_string(settings, FreeRDP_RemoteApplicationProgram,
+	                                      _remoteApp->program.c_str()) &&
+	          freerdp_settings_set_string(settings, FreeRDP_RemoteApplicationCmdLine,
+	                                      optional(_remoteApp->arguments)) &&
+	          freerdp_settings_set_string(settings, FreeRDP_RemoteApplicationWorkingDir,
+	                                      optional(_remoteApp->workingDirectory));
+	for (const auto id : { FreeRDP_RemoteApplicationMode, FreeRDP_RemoteAppLanguageBarSupported,
+	                       FreeRDP_Workarea, FreeRDP_DisableWallpaper,
+	                       FreeRDP_DisableFullWindowDrag })
+		rc = rc && freerdp_settings_set_bool(settings, id, TRUE);
+	if (!rc)
+		error = "Cannot configure the remote app";
+	return rc;
+}
+void SdlLauncher::remoteAppRefused(UINT16 execResult, UINT32 rawResult)
+{
+	if (!_remoteApp)
+		return;
+	std::lock_guard lock(_mutex);
+	if (!_remoteAppRefusal)
+		_remoteAppRefusal = { execResult, rawResult };
 }
 bool SdlLauncher::authenticate(char** username, char** password, char** domain,
                                rdp_auth_reason reason, bool rejected)
@@ -1088,6 +1150,14 @@ void SdlLauncher::terminal(const char* outcome, int code, const std::string& det
 	number(event.get(), "errorInfo", freerdp_error_info(_context->instance));
 	boolean(event.get(), "hadConnected", _hadConnected);
 	text(event.get(), "detail", detail.c_str());
+	{
+		std::lock_guard lock(_mutex);
+		if (_remoteAppRefusal)
+		{
+			number(event.get(), "remoteAppResult", _remoteAppRefusal->first);
+			number(event.get(), "remoteAppError", _remoteAppRefusal->second);
+		}
+	}
 	std::ignore = send(std::move(event));
 }
 void SdlLauncher::setupFailed(const std::string& detail)
@@ -1098,7 +1168,16 @@ void SdlLauncher::ended(int exitCode, const std::string& detail)
 {
 	const char* outcome = "client_error";
 	const auto info = freerdp_error_info(_context->instance);
-	if (_cancelled || exitCode == sdl::error::CONNECT_CANCELLED)
+	bool refused = false;
+	{
+		std::lock_guard lock(_mutex);
+		refused = _remoteAppRefusal.has_value();
+	}
+	if (_cancelled)
+		outcome = "cancelled";
+	else if (refused) // The client disconnects for this, which looks like a cancellation.
+		outcome = "remote_app_refused";
+	else if (exitCode == sdl::error::CONNECT_CANCELLED)
 		outcome = "cancelled";
 	else if (exitCode == sdl::error::LOGOFF || exitCode == sdl::error::DISCONNECT_BY_USER ||
 	         info == ERRINFO_LOGOFF_BY_USER)
@@ -1127,6 +1206,9 @@ void SdlLauncher::serviceFocus()
 	auto windows = SDL_GetWindows(&count);
 	for (int i = 0; windows && i < count; i++)
 	{
+		// A RemoteApp session keeps its desktop windows hidden.
+		if ((SDL_GetWindowFlags(windows[i]) & SDL_WINDOW_HIDDEN) != 0)
+			continue;
 		if (focusRestoresWindow(SDL_GetWindowFlags(windows[i])))
 			std::ignore = SDL_RestoreWindow(windows[i]);
 		std::ignore = SDL_RaiseWindow(windows[i]);

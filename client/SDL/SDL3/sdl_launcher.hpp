@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,6 +38,9 @@ class SdlLauncher
 	}
 	bool refreshDisplaySelection(SdlContext& sdl); // SDL main thread only
 	bool applyTlsSecretsFile(rdpSettings* settings, std::string& error) const;
+	bool applyRemoteApp(rdpSettings* settings, std::string& error) const;
+	// The server did not start the app (TS_RAIL_ORDER_EXEC_RESULT). The session ends with this.
+	void remoteAppRefused(UINT16 execResult, UINT32 rawResult);
 	bool authenticate(char** username, char** password, char** domain, rdp_auth_reason reason,
 	                  bool rejected = false);
 	DWORD certificate(const char* host, UINT16 port, const char* commonName, const char* subject,
@@ -90,6 +94,14 @@ class SdlLauncher
 	int _fd;
 	std::string _sessionId;
 	std::string _tlsSecretsFile;
+	struct RemoteApp
+	{
+		std::string program;
+		std::string arguments;
+		std::string workingDirectory;
+	};
+	std::optional<RemoteApp> _remoteApp;
+	std::optional<std::pair<UINT16, UINT32>> _remoteAppRefusal; // guarded by _mutex
 	std::vector<SdlMonitorSelection> _displaySelections;
 	rdpContext* _context;
 	std::mutex _mutex;

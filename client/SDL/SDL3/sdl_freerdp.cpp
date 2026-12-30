@@ -916,7 +916,8 @@ int main(int argc, char* argv[])
 	if (bridge)
 	{
 		std::string error;
-		if (!bridge->applyTlsSecretsFile(settings, error))
+		if (!bridge->applyTlsSecretsFile(settings, error) ||
+		    !bridge->applyRemoteApp(settings, error))
 		{
 			bridge->setupFailed(error);
 			bridge.reset();
