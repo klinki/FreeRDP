@@ -194,6 +194,8 @@ int SdlContext::join()
 
 void SdlContext::cleanup()
 {
+	/* The windows own fonts and renderers, they must be gone before SDL shuts down. */
+	_rail.cleanup();
 	std::unique_lock lock(_critical);
 	_windows.clear();
 	_fullscreenState.clear();

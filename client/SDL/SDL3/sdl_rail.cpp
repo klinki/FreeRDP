@@ -56,9 +56,42 @@ SdlRail::SdlRail(SdlContext* context) : _context(context)
 {
 }
 
+/* Number of SDL parents above the window. */
+static size_t windowDepth(SDL_Window* window)
+{
+	size_t depth = 0;
+	if (!window)
+		return depth;
+	for (SDL_Window* p = SDL_GetWindowParent(window); p; p = SDL_GetWindowParent(p))
+		depth++;
+	return depth;
+}
+
+static void releaseDeepestFirst(std::vector<std::pair<size_t, SdlRailWindow*>>& release)
+{
+	std::sort(release.begin(), release.end(),
+	          [](const auto& a, const auto& b) { return a.first > b.first; });
+	for (auto& [depth, win] : release)
+		win->releaseWindow();
+}
+
 SdlRail::~SdlRail()
 {
 	railPlatformSetNativeLoopHandler({});
+}
+
+void SdlRail::cleanup()
+{
+	std::unique_lock lock(_windowsLock);
+	/* SDL destroys child windows together with their parent: release the deepest child first. */
+	std::vector<std::pair<size_t, SdlRailWindow*>> release;
+	for (auto& [wid, win] : _windows)
+		release.emplace_back(windowDepth(win.window()), &win);
+	for (auto& [wid, win] : _deadWindows)
+		release.emplace_back(windowDepth(win.window()), &win);
+	releaseDeepestFirst(release);
+	_windows.clear();
+	_deadWindows.clear();
 }
 
 SdlRail* SdlRail::get(rdpContext* context)
@@ -732,15 +765,9 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
 	{
 		if (!win.window())
 			continue;
-		size_t depth = 0;
-		for (SDL_Window* p = SDL_GetWindowParent(win.window()); p; p = SDL_GetWindowParent(p))
-			depth++;
-		release.emplace_back(depth, &win);
+		release.emplace_back(windowDepth(win.window()), &win);
 	}
-	std::sort(release.begin(), release.end(),
-	          [](const auto& a, const auto& b) { return a.first > b.first; });
-	for (auto& [depth, win] : release)
-		win->releaseWindow();
+	releaseDeepestFirst(release);
 
 	/* Erase deleted windows; their SDL windows are gone already. */
 	for (auto it = _windows.begin(); it != _windows.end();)

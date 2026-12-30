@@ -50,6 +50,9 @@ class SdlRail
 	explicit SdlRail(SdlContext* context);
 	~SdlRail();
 
+	/* Main thread, connection stopped: destroy all windows while SDL is still running. */
+	void cleanup();
+
 	SdlRail(const SdlRail&) = delete;
 	SdlRail(SdlRail&&) = delete;
 	SdlRail& operator=(const SdlRail&) = delete;
