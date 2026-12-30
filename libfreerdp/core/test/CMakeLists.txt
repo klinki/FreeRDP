@@ -21,7 +21,7 @@ if(BUILD_TESTING_INTERNAL)
     TestRdpPacketLengths.c
   )
   if(WITH_RDPEUDP)
-    list(APPEND TESTS TestRdpUdp.c)
+    list(APPEND TESTS TestRdpUdp.c TestRdpEmt.c)
   endif()
 endif()
 
@@ -60,6 +60,10 @@ add_compile_definitions(TESTING_SRC_DIRECTORY="${PROJECT_SOURCE_DIR}")
 # TestCore does not call winpr-tools APIs. The link was added with
 # TestFuzzServer's on-the-fly cert generation and broke -DWITH_WINPR_TOOLS=OFF.
 target_link_libraries(${MODULE_NAME} PRIVATE freerdp-client)
+if(BUILD_TESTING_INTERNAL AND WITH_RDPEUDP)
+  # TestRdpEmt plays the TLS server inside the tunnel
+  target_link_libraries(${MODULE_NAME} PRIVATE ${OPENSSL_LIBRARIES})
+endif()
 set(CORE_FUZZER_LIBS freerdp-client ${OPENSSL_LIBRARIES})
 if(WITH_WINPR_TOOLS)
   list(APPEND CORE_FUZZER_LIBS winpr-tools)

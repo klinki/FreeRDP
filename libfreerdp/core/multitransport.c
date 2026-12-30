@@ -71,6 +71,7 @@ struct rdp_multitransport
 	/* client-side data */
 	CRITICAL_SECTION lock;
 	HANDLE event;
+	HANDLE writable; /* set when a sender that waits for the tunnel has to look again */
 	wQueue* events;
 	rdpEmt* reliable;
 	FreeRDP_MultitransportTunnelState reliableState;
@@ -290,6 +291,11 @@ static void multitransport_tunnel_event(void* custom, rdpEmt* emt, RDPEMT_EVENT 
 	WINPR_ASSERT(multi);
 	WINPR_UNUSED(emt);
 
+	if ((event == RDPEMT_EVENT_WRITABLE) || (event == RDPEMT_EVENT_FAILED))
+		(void)SetEvent(multi->writable);
+	if (event == RDPEMT_EVENT_WRITABLE)
+		return;
+
 	mt_event* ev = calloc(1, sizeof(mt_event));
 	if (!ev)
 		goto fail;
@@ -302,6 +308,7 @@ static void multitransport_tunnel_event(void* custom, rdpEmt* emt, RDPEMT_EVENT 
 		case RDPEMT_EVENT_FAILED:
 			ev->type = MT_EVENT_FAILED;
 			break;
+		case RDPEMT_EVENT_WRITABLE: /* handled above */
 		case RDPEMT_EVENT_AUTODETECT_REQUEST:
 		case RDPEMT_EVENT_DATA:
 		default:
@@ -783,8 +790,9 @@ rdpMultitransport* multitransport_new(rdpRdp* rdp, WINPR_ATTR_UNUSED UINT16 prot
 
 	multi->rdp = rdp;
 	multi->event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	multi->writable = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	multi->events = Queue_New(TRUE, -1, -1);
-	if (!multi->event || !multi->events)
+	if (!multi->event || !multi->writable || !multi->events)
 		goto fail;
 	{
 		wObject* obj = Queue_Object(multi->events);
@@ -818,6 +826,8 @@ void multitransport_free(rdpMultitransport* multitransport)
 	Queue_Free(multitransport->events);
 	if (multitransport->event)
 		(void)CloseHandle(multitransport->event);
+	if (multitransport->writable)
+		(void)CloseHandle(multitransport->writable);
 	DeleteCriticalSection(&multitransport->lock);
 	free(multitransport);
 }
@@ -874,10 +884,28 @@ BOOL freerdp_multitransport_send_dvc(rdpContext* context, UINT32 tunnelType, con
 	if (!multi || (tunnelType != TUNNELTYPE_UDPFECR))
 		return FALSE;
 
-	BOOL rc = FALSE;
-	EnterCriticalSection(&multi->lock);
-	if (multi->reliable && (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY))
-		rc = rdpemt_send_data(multi->reliable, data, length);
-	LeaveCriticalSection(&multi->lock);
-	return rc;
+	/* A channel that produces data faster than the network takes it waits here, as it would for the
+	 * socket of the main connection. The tunnel ends the wait at the latest when it fails, which
+	 * takes it 16 seconds without a sign of life from the server. */
+	while (TRUE)
+	{
+		BOOL rc = FALSE;
+		BOOL blocked = FALSE;
+		EnterCriticalSection(&multi->lock);
+		if (multi->reliable && (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY))
+		{
+			/* reset first: the event for what is found out next must not get lost */
+			(void)ResetEvent(multi->writable);
+			blocked = rdpemt_send_blocked(multi->reliable);
+			if (!blocked)
+				rc = rdpemt_send_data(multi->reliable, data, length);
+		}
+		LeaveCriticalSection(&multi->lock);
+		if (!blocked)
+			return rc;
+		if (freerdp_shall_disconnect_context(context))
+			return FALSE;
+		/* not for long: another sender that waits may have reset the event meanwhile */
+		(void)WaitForSingleObject(multi->writable, 100);
+	}
 }

@@ -37,11 +37,12 @@ typedef struct rdp_emt rdpEmt;
 
 typedef enum
 {
-	RDPEMT_EVENT_READY,             /**< the server accepted the Tunnel Create Request */
-	RDPEMT_EVENT_FAILED,            /**< the tunnel could not be set up, or broke down */
-	RDPEMT_EVENT_DATA,              /**< HigherLayerData of one Tunnel Data PDU */
-	RDPEMT_EVENT_AUTODETECT_REQUEST /**< one RDP_TUNNEL_SUBHEADER of type
-	                                     TYPE_ID_AUTODETECT_REQUEST, from SubHeaderLength on */
+	RDPEMT_EVENT_READY,              /**< the server accepted the Tunnel Create Request */
+	RDPEMT_EVENT_FAILED,             /**< the tunnel could not be set up, or broke down */
+	RDPEMT_EVENT_DATA,               /**< HigherLayerData of one Tunnel Data PDU */
+	RDPEMT_EVENT_AUTODETECT_REQUEST, /**< one RDP_TUNNEL_SUBHEADER of type
+	                                      TYPE_ID_AUTODETECT_REQUEST, from SubHeaderLength on */
+	RDPEMT_EVENT_WRITABLE /**< rdpemt_send_blocked() returned \b TRUE and no longer does */
 } RDPEMT_EVENT;
 
 /** Called on the tunnel thread. The data of RDPEMT_EVENT_DATA and
@@ -74,15 +75,22 @@ FREERDP_LOCAL rdpEmt* rdpemt_new(wLog* log, UINT32 requestId, const BYTE* cookie
                                  const char* hostname, const BYTE* publicKey,
                                  size_t publicKeyLength, rdpEmtEventFn callback, void* custom);
 
-WINPR_ATTR_NODISCARD
 /* Sheltie: performance monitoring of the tunnel's datagrams. Call before rdpemt_start. */
 FREERDP_LOCAL void rdpemt_set_context(rdpEmt* emt, rdpContext* context);
 
+WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdpemt_start(rdpEmt* emt, const struct sockaddr* addr, size_t addrlen);
 
-/** Sends one Tunnel Data PDU. Thread safe. */
+/** Sends one Tunnel Data PDU. It is taken however much waits to be sent already, see
+ * rdpemt_send_blocked(). Thread safe. */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdpemt_send_data(rdpEmt* emt, const BYTE* data, size_t length);
+
+/** TRUE while the network takes data slower than it is sent and enough of it waits already. The
+ * sender then holds back until RDPEMT_EVENT_WRITABLE. A tunnel that failed is not blocked, sending
+ * on it fails. Thread safe. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL rdpemt_send_blocked(rdpEmt* emt);
 
 /** Sends one RDP_TUNNEL_SUBHEADER, from SubHeaderLength on, in a Tunnel Data PDU without
  * HigherLayerData. Thread safe. */
@@ -150,6 +158,12 @@ WINPR_ATTR_NODISCARD
 static inline BOOL rdpemt_send_data(WINPR_ATTR_UNUSED rdpEmt* emt,
                                     WINPR_ATTR_UNUSED const BYTE* data,
                                     WINPR_ATTR_UNUSED size_t length)
+{
+	return FALSE;
+}
+
+WINPR_ATTR_NODISCARD
+static inline BOOL rdpemt_send_blocked(WINPR_ATTR_UNUSED rdpEmt* emt)
 {
 	return FALSE;
 }

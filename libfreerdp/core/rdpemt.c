@@ -103,6 +103,7 @@ struct rdp_emt
 	BOOL handshakeDone;
 	BOOL ready;
 	BOOL failed;
+	BOOL blocked; /* a sender was told to hold back */
 	UINT64 started;
 
 	/* TLS output not yet on the connection, and plaintext not yet parsed into tunnel PDUs;
@@ -549,6 +550,65 @@ static BOOL emt_receive(void* custom, const BYTE* data, size_t length)
 	return emt_run_tls(emt);
 }
 
+/* The TLS session of the tunnel follows the settings of the main connection: protocol versions,
+ * security level and cipher list (/tls:). It never goes below TLS 1.2, which is what reliable
+ * RDP-UDP connections of Windows use, so a session that is limited to an older version stays on
+ * TCP. */
+WINPR_ATTR_NODISCARD
+static BOOL emt_apply_tls_settings(rdpEmt* emt)
+{
+	WINPR_ASSERT(emt);
+	WINPR_ASSERT(emt->ctx);
+
+	const rdpSettings* settings = emt->context ? emt->context->settings : nullptr;
+	UINT16 min = TLS1_2_VERSION;
+	UINT16 max = 0; /* no limit */
+	const char* ciphers = nullptr;
+	if (settings)
+	{
+		const UINT16 wanted = freerdp_settings_get_uint16(settings, FreeRDP_TLSMinVersion);
+		if (wanted > min)
+			min = wanted;
+		max = freerdp_settings_get_uint16(settings, FreeRDP_TLSMaxVersion);
+		ciphers = freerdp_settings_get_string(settings, FreeRDP_AllowedTlsCiphers);
+	}
+	if ((max != 0) && (max < min))
+	{
+		WLog_Print(emt->log, WLOG_WARN,
+		           "the settings limit TLS to version 0x%04" PRIx16
+		           ", the tunnel needs 0x%04" PRIx16,
+		           max, min);
+		return FALSE;
+	}
+	if (!SSL_CTX_set_min_proto_version(emt->ctx, min) ||
+	    !SSL_CTX_set_max_proto_version(emt->ctx, max))
+	{
+		WLog_Print(emt->log, WLOG_ERROR, "failed to set the TLS versions");
+		return FALSE;
+	}
+
+#if !defined(LIBRESSL_VERSION_NUMBER)
+	if (settings)
+	{
+		const UINT32 level = freerdp_settings_get_uint32(settings, FreeRDP_TlsSecLevel);
+		SSL_CTX_set_security_level(emt->ctx, WINPR_ASSERTING_INT_CAST(int, level));
+	}
+#endif
+
+	if (!ciphers)
+		ciphers = "ECDHE-RSA-AES256-GCM-SHA384:"
+		          "ECDHE-RSA-AES128-GCM-SHA256:"
+		          "ECDHE-ECDSA-AES256-GCM-SHA384:"
+		          "ECDHE-ECDSA-AES128-GCM-SHA256:"
+		          "AES256-GCM-SHA384:AES128-GCM-SHA256";
+	if (!SSL_CTX_set_cipher_list(emt->ctx, ciphers))
+	{
+		WLog_Print(emt->log, WLOG_ERROR, "SSL_CTX_set_cipher_list %s failed", ciphers);
+		return FALSE;
+	}
+	return TRUE;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL emt_start_tls(rdpEmt* emt)
 {
@@ -558,23 +618,11 @@ static BOOL emt_start_tls(rdpEmt* emt)
 	if (!emt->ctx)
 		return FALSE;
 
-	if (!SSL_CTX_set_min_proto_version(emt->ctx, TLS1_2_VERSION))
-	{
-		WLog_Print(emt->log, WLOG_ERROR, "SSL_CTX_set_min_proto_version failed");
+	if (!emt_apply_tls_settings(emt))
 		return FALSE;
-	}
 	SSL_CTX_set_options(emt->ctx, SSL_OP_NO_TICKET | SSL_OP_NO_COMPRESSION);
 	/* the certificate is checked against the main connection's in emt_verify_peer */
 	SSL_CTX_set_verify(emt->ctx, SSL_VERIFY_NONE, nullptr);
-	if (!SSL_CTX_set_cipher_list(emt->ctx, "ECDHE-RSA-AES256-GCM-SHA384:"
-	                                       "ECDHE-RSA-AES128-GCM-SHA256:"
-	                                       "ECDHE-ECDSA-AES256-GCM-SHA384:"
-	                                       "ECDHE-ECDSA-AES128-GCM-SHA256:"
-	                                       "AES256-GCM-SHA384:AES128-GCM-SHA256"))
-	{
-		WLog_Print(emt->log, WLOG_ERROR, "SSL_CTX_set_cipher_list failed");
-		return FALSE;
-	}
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
 	if (!SSL_CTX_set_ciphersuites(emt->ctx, "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"))
 	{
@@ -649,6 +697,12 @@ static BOOL emt_poll(rdpEmt* emt)
 	{
 		emt_fail(emt, "the RDP-UDP connection failed");
 		return FALSE;
+	}
+
+	if (emt->blocked && !rdpudp_send_blocked(emt->udp))
+	{
+		emt->blocked = FALSE;
+		emt->callback(emt->custom, emt, RDPEMT_EVENT_WRITABLE, nullptr, 0);
 	}
 
 	if (!emt->tlsStarted && (rdpudp_get_state(emt->udp) == RDPUDP_STATE_ESTABLISHED))
@@ -873,6 +927,18 @@ BOOL rdpemt_send_data(rdpEmt* emt, const BYTE* data, size_t length)
 	}
 	LeaveCriticalSection(&emt->lock);
 	return rc;
+}
+
+BOOL rdpemt_send_blocked(rdpEmt* emt)
+{
+	WINPR_ASSERT(emt);
+
+	EnterCriticalSection(&emt->lock);
+	const BOOL blocked = emt->ready && !emt->failed && rdpudp_send_blocked(emt->udp);
+	if (blocked)
+		emt->blocked = TRUE;
+	LeaveCriticalSection(&emt->lock);
+	return blocked;
 }
 
 BOOL rdpemt_set_receiver(rdpEmt* emt, rdpEmtReceiverFn receiver, void* custom, wQueue* pending)
