@@ -28,7 +28,8 @@ enum class RailPlatformKind
 	None,
 	X11,
 	Wayland,
-	Win32
+	Win32,
+	MacOS
 };
 
 /* Window resize band integration mechanism. */
@@ -55,6 +56,11 @@ struct RailPlatformCaps
 {
 	RailPlatformKind kind = RailPlatformKind::None;
 	bool supportsWindowPositions = true;
+	/* Positions are in points of displays with their own pixel density (see SdlRailDisplayMap). */
+	bool positionsInPoints = false;
+	/* A window the server maximizes is only moved and resized: the monitors sent to the server
+	 * are the usable areas of the displays, so its rectangle is right already. */
+	bool maximizeByGeometry = false;
 	bool supportsTransparentWindows = true;
 	bool supportsRestack = false;
 	RailBandMechanism band = RailBandMechanism::None;
@@ -79,6 +85,9 @@ void railPlatformPrepareWindow(SDL_Window* window);
 
 /* Place a window by its client rect where SDL cannot (Win32 native frame); false otherwise. */
 bool railPlatformSetWindowRect(SDL_Window* window, const SDL_Rect& rect);
+
+/** The same in window coordinates, where the client maximizes by geometry; false otherwise. */
+bool railPlatformSetWindowBounds(SDL_Window* window, const SDL_Rect& bounds);
 
 /** Bounds (or usable bounds) of a display in pixels; SDL reports them in points. */
 [[nodiscard]] bool railDisplayRect(SDL_DisplayID display, bool usable, SDL_Rect& rect);

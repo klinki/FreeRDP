@@ -338,10 +338,9 @@ bool SdlWindow::ensureRenderTarget()
 	if (!_renderer)
 		return false;
 
-	int w = 0;
-	int h = 0;
-	if (!SDL_GetWindowSizeInPixels(_window, &w, &h))
-		return false;
+	const auto viewport = pixelViewport();
+	const int w = viewport.w;
+	const int h = viewport.h;
 	if (w <= 0 || h <= 0)
 		return false;
 
@@ -1032,11 +1031,18 @@ static SDL_Rect windowViewport(SDL_Window* window)
 
 SDL_Rect SdlWindow::pixelViewport() const
 {
+	if ((_contentSize.x > 0) && (_contentSize.y > 0))
+		return { 0, 0, _contentSize.x, _contentSize.y };
 	int width = 0;
 	int height = 0;
 	if (_window)
 		SDL_GetWindowSizeInPixels(_window, &width, &height);
 	return { 0, 0, width, height };
+}
+
+void SdlWindow::setContentSize(const SDL_Point& size)
+{
+	_contentSize = size;
 }
 
 bool SdlWindow::rebuildDesktopTextures()
@@ -1146,9 +1152,9 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
 	if (!SDL_SetRenderTarget(_renderer, _renderTarget))
 		return false;
 
-	int ww = 0;
-	int wh = 0;
-	SDL_GetWindowSizeInPixels(_window, &ww, &wh);
+	const auto viewport = pixelViewport();
+	const int ww = viewport.w;
+	const int wh = viewport.h;
 	/* The visible frame; the ring outside it (the resize band) stays fully transparent. */
 	const SDL_FRect frame = { static_cast<float>(inset.x), static_cast<float>(inset.y),
 		                      static_cast<float>(ww - inset.x - inset.w),
@@ -1252,6 +1258,8 @@ SdlWindow::SdlWindow(SDL_Window* parent, const SDL_Rect& rect, bool transparent,
 	                               : SDL_PROP_WINDOW_CREATE_MENU_BOOLEAN,
 	                       true);
 	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FOCUSABLE_BOOLEAN, false);
+	/* Like its parent: without it macOS shows the popup with one pixel per point. */
+	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
 #if defined(SDL_PROP_WINDOW_CREATE_CONSTRAIN_POPUP_BOOLEAN)
 	/* The server places RemoteApp popups; a moved one would map clicks to other points. */
 	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_CONSTRAIN_POPUP_BOOLEAN, false);

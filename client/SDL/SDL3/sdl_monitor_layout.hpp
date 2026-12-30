@@ -255,3 +255,19 @@ inline bool sdl_fullscreen_connect_monitors(std::vector<rdpMonitor>& list,
 		return true;
 	return sdl_close_monitor_gaps(list, displays);
 }
+
+/**
+ * Monitors with the sizes of the usable display areas (list), at the origins of their displays.
+ * False if they are too small for the protocol or cannot be made adjacent.
+ */
+[[nodiscard]] inline bool sdl_remote_app_monitors(std::vector<rdpMonitor>& list,
+                                                  const std::vector<rdpMonitor>& displays)
+{
+	constexpr INT32 minimum = 200; /* MS-RDPEDISP 2.2.2.2.1 */
+	for (const auto& monitor : list)
+	{
+		if ((monitor.width < minimum) || (monitor.height < minimum))
+			return false;
+	}
+	return (list.size() < 2) || sdl_close_monitor_gaps(list, displays);
+}

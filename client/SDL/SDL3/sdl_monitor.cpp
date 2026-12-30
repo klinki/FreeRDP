@@ -39,6 +39,7 @@
 #include "sdl_monitor.hpp"
 #include "sdl_context.hpp"
 #include "sdl_monitor_layout.hpp"
+#include "sdl_rail_platform.hpp"
 
 typedef struct
 {
@@ -136,13 +137,10 @@ int sdl_list_monitors([[maybe_unused]] SdlContext* sdl)
 		if (freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode))
 		{
 			/* RAIL requires full display coverage for 1:1 coordinates. Work area insets
-			 * are reported via SPI_SET_WORK_AREA instead of clipping session size. */
-			SDL_Rect rect = {};
-			if (SDL_GetDisplayBounds(monitor->orig_screen, &rect))
-			{
-				*pMaxWidth = WINPR_ASSERTING_INT_CAST(uint32_t, rect.w);
-				*pMaxHeight = WINPR_ASSERTING_INT_CAST(uint32_t, rect.h);
-			}
+			 * are reported via SPI_SET_WORK_AREA instead of clipping session size.
+			 * The monitor is in pixels; SDL_GetDisplayBounds() would be in points. */
+			*pMaxWidth = WINPR_ASSERTING_INT_CAST(uint32_t, monitor->width);
+			*pMaxHeight = WINPR_ASSERTING_INT_CAST(uint32_t, monitor->height);
 		}
 		else if (freerdp_settings_get_bool(settings, FreeRDP_Fullscreen))
 		{
@@ -214,6 +212,58 @@ static void sdl_shape_fullscreen_monitors(SdlContext* sdl, std::vector<rdpMonito
 			           monitors[x].width, monitors[x].height);
 }
 
+/* RemoteApp windows maximize to their monitor and menus stay inside it. The work area could keep
+ * them out of the menu bar and the Dock, but the server only takes one for the primary. Send the
+ * usable areas as the monitors where the client places windows by display (SdlRailDisplayMap).
+ *
+ * Windows draws every window of the session at one scale. Give all monitors the density and scale
+ * of the sharpest display, so that a window keeps its size when it moves to another one. */
+static void sdl_shape_remote_app_monitors(SdlContext* sdl, std::vector<rdpMonitor>& monitors)
+{
+	const rdpMonitor* sharpest = nullptr;
+	float density = 0.0f;
+	for (const auto& monitor : monitors)
+	{
+		const auto own = sdl->pixelDensity(monitor.orig_screen);
+		if (own > density)
+		{
+			density = own;
+			sharpest = &monitor;
+		}
+	}
+	if (!sharpest)
+		return;
+	const auto scale = sdl->getDisplay(sharpest->orig_screen).attributes;
+
+	auto displays = monitors;
+	const auto pixels = [density](int points)
+	{ return static_cast<INT32>(std::lround(static_cast<double>(points) * density)); };
+	for (size_t x = 0; x < monitors.size(); x++)
+	{
+		auto& monitor = monitors[x];
+		const auto bounds = sdl->displayBounds(monitor.orig_screen, false);
+		const auto usable = sdl->displayBounds(monitor.orig_screen, true);
+		monitor.attributes.desktopScaleFactor = scale.desktopScaleFactor;
+		monitor.attributes.deviceScaleFactor = scale.deviceScaleFactor;
+		sdl->applyMonitorScaleOverride(monitor);
+		monitor.x = pixels(bounds.x);
+		monitor.y = pixels(bounds.y);
+		displays[x] = monitor;
+		displays[x].width = pixels(bounds.w) & ~1; /* the server wants an even width */
+		displays[x].height = pixels(bounds.h);
+		monitor.width = pixels(usable.w) & ~1;
+		monitor.height = pixels(usable.h);
+	}
+	const bool usable = sdl_remote_app_monitors(monitors, displays);
+	if (!usable)
+	{
+		WLog_Print(sdl->getWLog(), WLOG_WARN,
+		           "the usable display areas make no valid monitor layout, sending whole displays");
+		monitors = displays;
+	}
+	sdl->getRailChannelContext().setMonitorShape(density, usable);
+}
+
 [[nodiscard]] static BOOL sdl_apply_display_properties(SdlContext* sdl)
 {
 	WINPR_ASSERT(sdl);
@@ -249,6 +299,9 @@ static void sdl_shape_fullscreen_monitors(SdlContext* sdl, std::vector<rdpMonito
 	}
 	if (sdl_connects_fullscreen(settings))
 		sdl_shape_fullscreen_monitors(sdl, monitors);
+	else if (freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode) &&
+	         railPlatformCaps().positionsInPoints)
+		sdl_shape_remote_app_monitors(sdl, monitors);
 	sdl->applyPrimaryMonitor(monitors);
 	return freerdp_settings_set_monitor_def_array_sorted(settings, monitors.data(),
 	                                                     monitors.size());
@@ -308,9 +361,15 @@ static void sdl_shape_fullscreen_monitors(SdlContext* sdl, std::vector<rdpMonito
 
 	auto monitor = static_cast<const rdpMonitor*>(
 	    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, 0));
-	if (sdl_connects_fullscreen(settings) &&
-	    freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate) &&
-	    (freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount) == 1) && monitor)
+	/* A RemoteApp session has no later layout update that carries the scale. Several monitors are
+	 * sent with a scale each, but Windows draws the session at this one: use the primary's, which
+	 * is the first definition. */
+	const bool usesDisplay =
+	    freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode) ||
+	    (sdl_connects_fullscreen(settings) &&
+	     freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate) &&
+	     (freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount) == 1));
+	if (usesDisplay && monitor)
 	{
 		const auto mask = freerdp_settings_get_uint64(settings, FreeRDP_MonitorOverrideFlags);
 		const auto wantDesktop = monitor->attributes.desktopScaleFactor;
@@ -352,8 +411,10 @@ BOOL sdl_detect_monitors(SdlContext* sdl, UINT32* pMaxWidth, UINT32* pMaxHeight)
 		return FALSE;
 
 	auto nr = freerdp_settings_get_uint32(settings, FreeRDP_NumMonitorIds);
-	/* Announce all monitors in RemoteApp mode so windows can maximize on secondary displays. */
-	if ((nr == 0) && freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode) &&
+	/* Announce all monitors in RemoteApp mode so windows can maximize on secondary displays.
+	 * Selected ones too, even if it is only one: without multimon the session gets a monitor
+	 * without a display, so the windows would open on the wrong display. */
+	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode) &&
 	    !freerdp_settings_get_bool(settings, FreeRDP_UseMultimon))
 	{
 		if (!freerdp_settings_set_bool(settings, FreeRDP_UseMultimon, TRUE))

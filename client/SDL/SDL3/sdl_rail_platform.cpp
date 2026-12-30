@@ -17,6 +17,9 @@
  * limitations under the License.
  */
 #include "sdl_rail_platform.hpp"
+#if defined(__APPLE__)
+#include "sdl_rail_macos.hpp"
+#endif
 #include "sdl_utils.hpp"
 #include "sdl_wayland.hpp"
 #include "sdl_win32.hpp"
@@ -62,6 +65,13 @@ static RailPlatformCaps detectRailPlatformCaps()
 		caps.supportsRestack = true;
 		caps.band = RailBandMechanism::NativeFrame;
 		caps.drag = RailDragModel::ModalLoop;
+	}
+	else if (sdl::utils::isCocoaDriver())
+	{
+		/* macOS: always composited. The server runs the drag, the window follows its orders. */
+		caps.kind = RailPlatformKind::MacOS;
+		caps.positionsInPoints = true;
+		caps.maximizeByGeometry = true;
 	}
 	return caps;
 }
@@ -141,9 +151,25 @@ void railPlatformPrepareWindow(SDL_Window* window)
 			if (!sdl_win32_use_native_frame(window))
 				WLog_WARN(TAG, "native window frame not available");
 			break;
+#if defined(__APPLE__)
+		case RailPlatformKind::MacOS:
+			if (!sdl_rail_macos_keep_position(window))
+				WLog_WARN(TAG, "macOS may move a RemoteApp window away from its position");
+			break;
+#endif
 		default:
 			break;
 	}
+}
+
+bool railPlatformSetWindowBounds([[maybe_unused]] SDL_Window* window,
+                                 [[maybe_unused]] const SDL_Rect& bounds)
+{
+#if defined(__APPLE__)
+	if (railPlatformCaps().kind == RailPlatformKind::MacOS)
+		return sdl_rail_macos_place(window, bounds);
+#endif
+	return false;
 }
 
 bool railDisplayRect(SDL_DisplayID display, bool usable, SDL_Rect& rect)

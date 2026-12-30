@@ -31,6 +31,7 @@
 #include <freerdp/types.h>
 
 class SdlWindow;
+class SdlRailDisplayMap;
 
 /* A decoded RAIL window icon (BGRA32 pixels). */
 struct SdlRailIcon
@@ -124,6 +125,18 @@ class SdlRailWindow
 	[[nodiscard]] bool takeUnconfirmedReport(SDL_Rect& rect);
 	/** Local window size in server pixels; SDL sizes are in points. */
 	[[nodiscard]] SDL_Point localSize();
+	/** Where the local window is, in the coordinates of outerRect(). */
+	[[nodiscard]] SDL_Point localPosition() const;
+	/** Displays to place the window with, where positions are in points. */
+	void setDisplayMap(std::shared_ptr<const SdlRailDisplayMap> map);
+	/** The display whose pixel density and position place the window; 0 without a display map. */
+	[[nodiscard]] SDL_DisplayID homeDisplay() const;
+	/** Place the window with this display from now on, for example the one it is dragged to. */
+	void setHomeDisplay(SDL_DisplayID display);
+	/** Pointer position on the local desktop, from one in the window. */
+	[[nodiscard]] SDL_FPoint toDesktop(const SDL_FPoint& pos) const;
+	/** Server pixels per point. */
+	[[nodiscard]] float serverDensity() const;
 	/** The pixel density changed under a size we set: the size has to be applied again. */
 	[[nodiscard]] bool takeDensityChange();
 
@@ -184,6 +197,8 @@ class SdlRailWindow
 		_maxState.rail = m;
 	}
 	void setServerMaximized(bool m);
+	/** The server maximized the window and only its geometry shows it (maximizeByGeometry). */
+	[[nodiscard]] bool maximizedByServer() const;
 	[[nodiscard]] bool railMinimized() const
 	{
 		return _minState.rail;
@@ -195,6 +210,8 @@ class SdlRailWindow
 	}
 	void setServerMinimized(bool m);
 	void noteLocalRestore();
+	/** Main thread: true once if the user has no way to reach this minimized window. */
+	[[nodiscard]] bool takeUnreachable();
 	[[nodiscard]] bool takeRestoreRetry();
 	/* Max or min pins the geometry (server/WM owns it): the client geometry apply is skipped. */
 	/* Re-arm geometry apply after server drag-restore. */
@@ -277,6 +294,9 @@ class SdlRailWindow
 	std::unique_ptr<SdlWindow> _win; /* local window+renderer (lazy, main thread) */
 	SDL_Rect _windowRect;            /* server offset/size */
 	SDL_Point _localShift = { 0, 0 }; /* Offset applied to local window coordinates */
+	std::shared_ptr<const SdlRailDisplayMap> _displayMap; /* nullptr: positions are pixels */
+	SDL_DisplayID _home = 0;                              /* kept while it shows the window */
+	bool _maximizedByServer = false;                      /* with maximizeByGeometry only */
 	uint32_t _style = 0;
 	uint32_t _exStyle = 0;
 	/* The shadow-rule suppression report in reconcile is once per window. */
@@ -301,6 +321,7 @@ class SdlRailWindow
 	bool _parentApplied = false;   /* transient-for owner applied (owned non-popup dialogs) */
 	StateSync _maxState;           /* maximize sync */
 	StateSync _minState;           /* minimize sync */
+	bool _unreachableTaken = false;
 	std::string _title = "RdpRailWindow";
 	SdlRailIcon _icon;
 	bool _iconDirty = false;
@@ -371,6 +392,13 @@ class SdlRailWindow
 	SDL_Point _requestedRel = { 0, 0 };
 	/* Caller holds _gfxLock. */
 	[[nodiscard]] SDL_Point sizeInPoints(const SDL_Point& pixels);
+	[[nodiscard]] SDL_Point positionInPoints(const SDL_Rect& outer) const;
+	[[nodiscard]] SDL_Point popupPositionInPoints(SDL_Window* parent, const SDL_Rect& outer,
+	                                              const SDL_Rect& parentRect, float density) const;
+	[[nodiscard]] SDL_Point currentSize();
+	void updateHome(const SDL_Rect& outer);
+	void updateContentSize();
+	[[nodiscard]] SDL_Rect outerRectLocked() const;
 	[[nodiscard]] float pixelDensity() const;
 	float _density = 1.0f;   /* pixels per point when the size was last applied */
 	SDL_Point _sizePixels{}; /* the size we applied, in server pixels ... */

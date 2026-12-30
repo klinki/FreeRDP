@@ -17,6 +17,8 @@
  * limitations under the License.
  */
 #include <algorithm>
+#include <cmath>
+#include <memory>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -34,6 +36,7 @@
 
 #include "sdl_rail.hpp"
 #include "sdl_context.hpp"
+#include "sdl_rail_display_map.hpp"
 #include "sdl_rail_platform.hpp"
 #include "sdl_types.hpp"
 #include "sdl_utils.hpp"
@@ -246,6 +249,8 @@ void SdlRail::handleMaximized(SDL_WindowID id)
 	auto* appWindow = getWindowBySdlId(id);
 	if (!appWindow || appWindow->isPopup() || !appWindow->window())
 		return;
+	if (railPlatformCaps().maximizeByGeometry)
+		return; /* only says that the window fills the usable area */
 	/* Skip echo of programmatic maximize, but trigger reconcile to update insets. */
 	if (appWindow->railMaximized())
 	{
@@ -394,12 +399,65 @@ void SdlRail::ensureActive(SDL_WindowID id)
 	sendClientActivate(wid, true);
 }
 
-bool SdlRail::translateToServer(SDL_WindowID id, float& x, float& y)
+void SdlRail::notePress(SDL_WindowID id)
+{
+	std::unique_lock lock(_windowsLock);
+	const auto* appWindow = getWindowBySdlId(id);
+	_press = {};
+	if (appWindow && !appWindow->isPopup())
+		_press = { appWindow->id(), appWindow->windowRect() };
+}
+
+/* A drag moves the origin, and also the size if it restores a maximized window. A resize at the left
+ * or top moves the origin too, but keeps the opposite edge. */
+[[nodiscard]] static bool movedByDrag(const SDL_Rect& from, const SDL_Rect& to)
+{
+	const bool resized = ((from.w != to.w) && (from.x + from.w == to.x + to.w)) ||
+	                     ((from.h != to.h) && (from.y + from.h == to.y + to.h));
+	return !resized && ((from.x != to.x) || (from.y != to.y));
+}
+
+SDL_FPoint SdlRail::pointerToServer(SdlRailWindow& window, const SDL_FPoint& pos, bool held)
+{
+	const SDL_FPoint desktop = window.toDesktop(pos);
+	const auto* under = _displayMap ? _displayMap->at(desktop) : nullptr;
+	/* A held button captures the pointer: it can be on another display than the window, and only
+	 * that display's position is right for it. */
+	if (held && under && (under->id != window.homeDisplay()))
+	{
+		/* The server is dragging the window along. Place it with the pointer's display, so that
+		 * the grabbed point stays under the pointer. */
+		if ((_press.id == window.id()) && movedByDrag(_press.rect, window.windowRect()))
+		{
+			window.setHomeDisplay(under->id);
+			if (!sdl_push_user_event(SDL_EVENT_USER_UPDATE))
+				WLog_WARN(TAG, "sdl_push_user_event failed");
+		}
+		return SdlRailDisplayMap::toPixels(*under, desktop);
+	}
+	/* The server moves the window during a drag and the local window follows a little later. Count
+	 * from where the window is now, or the drag would jitter. */
+	const SDL_Rect outer = window.outerRect();
+	const SDL_Point local = window.localPosition();
+	const SDL_Point origin = window.serverOrigin();
+	const float density = window.serverDensity();
+	return { static_cast<float>(origin.x + local.x - outer.x) + pos.x * density,
+		     static_cast<float>(origin.y + local.y - outer.y) + pos.y * density };
+}
+
+bool SdlRail::translateToServer(SDL_WindowID id, float& x, float& y, bool held)
 {
 	std::unique_lock lock(_windowsLock);
 	auto* appWindow = getWindowBySdlId(id);
 	if (!appWindow)
 		return false;
+	if (railPlatformCaps().positionsInPoints)
+	{
+		const SDL_FPoint pos = pointerToServer(*appWindow, { x, y }, held);
+		x = pos.x - static_cast<float>(_inputOrigin.x);
+		y = pos.y - static_cast<float>(_inputOrigin.y);
+		return true;
+	}
 	SDL_FPoint rpos = { x, y };
 	if (auto* renderer = appWindow->renderer())
 		(void)SDL_RenderCoordinatesFromWindow(renderer, x, y, &rpos.x, &rpos.y);
@@ -451,6 +509,7 @@ SdlRailWindow* SdlRail::addWindow(uint64_t id, const SDL_Rect& rect)
 	auto res = _windows.emplace(std::piecewise_construct, std::forward_as_tuple(id),
 	                            std::forward_as_tuple(id, rect));
 	res.first->second.setLocalShift(_localShift);
+	res.first->second.setDisplayMap(_displayMap);
 	return &res.first->second;
 }
 
@@ -460,8 +519,12 @@ void SdlRail::updateCoordinates()
 	const auto* settings = _context->common()->context.settings;
 	_displayShift = { freerdp_settings_get_int32(settings, FreeRDP_MonitorLocalShiftX),
 		              freerdp_settings_get_int32(settings, FreeRDP_MonitorLocalShiftY) };
+	if (railPlatformCaps().positionsInPoints)
+		_displayShift = { 0, 0 }; /* one shift does not fit all displays, _displayMap converts */
 	_localShift = railPlatformCaps().supportsWindowPositions ? _displayShift : SDL_Point{ 0, 0 };
 	_inputOrigin = { 0, 0 };
+	_serverMonitors.clear();
+	_displayMapStale = true;
 	const UINT32 count = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
 	for (UINT32 x = 0; x < count; x++)
 	{
@@ -471,10 +534,81 @@ void SdlRail::updateCoordinates()
 			continue;
 		_inputOrigin.x = std::min(_inputOrigin.x, mon->x);
 		_inputOrigin.y = std::min(_inputOrigin.y, mon->y);
+		_serverMonitors.push_back(
+		    { mon->orig_screen, { mon->x, mon->y, mon->width, mon->height } });
 	}
 	WLog_DBG(TAG, "coordinates: display shift %d,%d window shift %d,%d input origin %d,%d",
 	         _displayShift.x, _displayShift.y, _localShift.x, _localShift.y, _inputOrigin.x,
 	         _inputOrigin.y);
+}
+
+void SdlRail::setMonitorShape(float density, bool usable)
+{
+	std::unique_lock lock(_windowsLock);
+	_monitorDensity = density;
+	_monitorsUsable = usable;
+}
+
+void SdlRail::updateDisplayMap()
+{
+	if (!_displayMapStale || !railPlatformCaps().positionsInPoints)
+		return;
+	_displayMapStale = false;
+	std::vector<SdlRailDisplayMap::Display> displays;
+	for (const auto& [id, pixels] : _serverMonitors)
+	{
+		/* The monitor is the usable area of its display at connect. Its size stays the same if
+		 * the Dock takes another part of the display later, see sendWorkArea(). */
+		SDL_Rect bounds{};
+		/* A monitor whose display is gone: its windows go to the nearest one left. */
+		if (_monitorsUsable ? !SDL_GetDisplayUsableBounds(id, &bounds)
+		                    : !SDL_GetDisplayBounds(id, &bounds))
+			continue;
+		const SDL_Rect points = {
+			bounds.x, bounds.y,
+			static_cast<int>(std::lroundf(static_cast<float>(pixels.w) / _monitorDensity)),
+			static_cast<int>(std::lroundf(static_cast<float>(pixels.h) / _monitorDensity))
+		};
+		WLog_DBG(TAG, "display %" PRIu32 ": %d,%d %dx%d points, server %d,%d %dx%d", id, points.x,
+		         points.y, points.w, points.h, pixels.x, pixels.y, pixels.w, pixels.h);
+		displays.push_back({ id, points, pixels });
+	}
+	if (displays.empty())
+		WLog_WARN(TAG, "no display for the monitors of the session, windows may be misplaced");
+	_displayMap = std::make_shared<const SdlRailDisplayMap>(std::move(displays));
+	for (auto& it : _windows)
+		it.second.setDisplayMap(_displayMap);
+}
+
+void SdlRail::noteDisplaysChanged()
+{
+	if (!railPlatformCaps().positionsInPoints)
+		return;
+	std::unique_lock lock(_windowsLock);
+	_displayMapStale = true;
+	/* The Dock or menu bar may take another part of the display now. */
+	_sentWorkArea = {};
+	if (_enabled && !sdl_push_user_event(SDL_EVENT_USER_UPDATE))
+		WLog_WARN(TAG, "sdl_push_user_event failed");
+}
+
+/* Caller holds _windowsLock. */
+bool SdlRail::primaryRect(bool usable, SDL_Rect& rect) const
+{
+	if (!railPlatformCaps().positionsInPoints)
+		return railDisplayRect(SDL_GetPrimaryDisplay(), usable, rect);
+	/* The server's primary monitor need not be the primary display. */
+	const auto* primary = _displayMap ? _displayMap->primary() : nullptr;
+	if (!primary)
+		return false;
+	rect = primary->pixels;
+	if (!usable)
+		return true;
+	SDL_Rect area{};
+	if (!SDL_GetDisplayUsableBounds(primary->id, &area))
+		return false;
+	area = SdlRailDisplayMap::areaToPixels(*primary, area);
+	return SDL_GetRectIntersection(&area, &primary->pixels, &rect);
 }
 
 void SdlRail::enableRemoteAppMode(bool enable)
@@ -545,12 +679,13 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
 		return true;
 
 	std::unique_lock lock(_windowsLock);
+	updateDisplayMap();
 
 	/* Report workarea once (avoids maximizing under local panels). */
 	if (_sentWorkArea.w == 0)
 	{
 		SDL_Rect usable{};
-		if (railDisplayRect(SDL_GetPrimaryDisplay(), true, usable))
+		if (primaryRect(true, usable))
 			sendWorkArea(usable);
 	}
 
@@ -653,6 +788,14 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
 			         static_cast<uint32_t>(win.id()), unconfirmed.w, unconfirmed.h);
 			sendClientWindowMove(&win, unconfirmed);
 		}
+		/* A window that was minimized when the session dropped comes back that way, and macOS
+		 * has no taskbar or Dock tile for a window that was never shown here. */
+		if (_enabled && win.takeUnreachable())
+		{
+			WLog_DBG(TAG, "restoring id=0x%08" PRIx32 ", it is minimized since before the connect",
+			         static_cast<uint32_t>(win.id()));
+			sendSystemCommand(&win, SC_RESTORE);
+		}
 		if (win.takeRestoreRetry())
 		{
 			WLog_DBG(TAG, "restore resent id=0x%08" PRIx32, static_cast<uint32_t>(win.id()));
@@ -739,6 +882,18 @@ bool SdlRail::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
 		{
 			parent = chosen->window();
 			parentRect = chosen->outerRect(); /* the SDL window's on-screen geometry */
+		}
+		/* A window across two displays is shown as part of its home display, and so are its
+		 * popups. Else a popup is placed with its own display. */
+		if (chosen && _displayMap)
+		{
+			const auto* home = _displayMap->display(chosen->homeDisplay());
+			const auto* own = _displayMap->find(popup.outerRect());
+			const bool across = home && !SdlRailDisplayMap::contains(*home, parentRect);
+			if (across)
+				popup.setHomeDisplay(home->id);
+			else if (own)
+				popup.setHomeDisplay(own->id);
 		}
 		popup.paint(primary, fallbackFormat, damage, parent, parentRect);
 	}
@@ -887,6 +1042,15 @@ bool SdlRail::init(RailClientContext* rail)
 		updateCoordinates();
 	}
 	const RailPlatformCaps& caps = railPlatformCaps();
+	if (caps.drag == RailDragModel::None)
+	{
+		/* Without this the server stops moving the window and waits for a local drag. */
+		auto* settings = _context->context()->settings;
+		const auto flags = freerdp_settings_get_uint32(settings, FreeRDP_RemoteAppFeatureFlags);
+		if (!freerdp_settings_set_uint32(settings, FreeRDP_RemoteAppFeatureFlags,
+		                                 flags & ~TS_RAIL_CLIENTSTATUS_ALLOWLOCALMOVESIZE))
+			return false;
+	}
 	railPlatformSetNativeLoopHandler({ this, redrawDuringSizeMove, nativeResize });
 	WLog_DBG(TAG, "RAIL channel initialized: driver=%s windowPositions=%d transparentWindows=%d",
 	         SDL_GetCurrentVideoDriver(), caps.supportsWindowPositions ? 1 : 0,
@@ -1124,12 +1288,12 @@ void SdlRail::nativeResize(void* userdata, SDL_WindowID id, int moveType, bool e
 	auto* appWindow = rail->getWindowBySdlId(id);
 	if (!appWindow || !appWindow->window() || appWindow->isDeleted())
 		return;
-	int x = 0;
-	int y = 0;
 	const SDL_Point size = appWindow->localSize();
 	const int w = size.x;
 	const int h = size.y;
-	SDL_GetWindowPosition(appWindow->window(), &x, &y);
+	const SDL_Point pos = appWindow->localPosition();
+	const int x = pos.x;
+	const int y = pos.y;
 	WLog_DBG(TAG, "native resize end id=0x%08" PRIx64 " %d,%d %dx%d", appWindow->id(), x, y, w, h);
 	rail->reportAndAdopt(appWindow, x, y, w, h);
 }
@@ -1330,13 +1494,17 @@ void SdlRail::reportMaximizedWorkArea(SdlRailWindow* appWindow)
 		return;
 	/* Clip work area within primary display bounds. */
 	SDL_Rect primary{};
-	if (!railDisplayRect(SDL_GetPrimaryDisplay(), false, primary))
+	if (!primaryRect(false, primary))
 		return;
 	/* Without readable positions a maximized window is taken to be on the primary monitor. */
 	int x = primary.x;
 	int y = primary.y;
 	if (railPlatformCaps().supportsWindowPositions)
-		SDL_GetWindowPosition(appWindow->window(), &x, &y);
+	{
+		const SDL_Point pos = appWindow->localPosition();
+		x = pos.x;
+		y = pos.y;
+	}
 	const SDL_Rect area = { x, y, w, h };
 	SDL_Rect overlap{};
 	if (!SDL_GetRectIntersection(&area, &primary, &overlap) || !SDL_RectsEqual(&overlap, &area))
@@ -1362,6 +1530,11 @@ void SdlRail::syncGeometry(SDL_WindowID id)
 		return;
 
 	/* Geometry is server/WM-owned when maximized or minimized. */
+	if (w->maximizedByServer())
+	{
+		w->clearGeomApplyPending();
+		return;
+	}
 	if (w->effectivelyMaximized())
 	{
 		reportMaximizedWorkArea(w);
@@ -1396,7 +1569,11 @@ void SdlRail::syncGeometry(SDL_WindowID id)
 	int lx = vis.x;
 	int ly = vis.y;
 	if (posKnown)
-		SDL_GetWindowPosition(w->window(), &lx, &ly);
+	{
+		const SDL_Point pos = w->localPosition();
+		lx = pos.x;
+		ly = pos.y;
+	}
 	else
 		clampIntoDesktop(*w, lx, ly, lw, lh);
 
@@ -1531,12 +1708,12 @@ void SdlRail::completeLocalMoveIfPending()
 	/* Finalize WM resize before reading final size. */
 	(void)SDL_SyncWindow(appWindow->window());
 
-	int x = 0;
-	int y = 0;
 	const SDL_Point size = appWindow->localSize();
 	int w = size.x;
 	int h = size.y;
-	SDL_GetWindowPosition(appWindow->window(), &x, &y);
+	const SDL_Point pos = appWindow->localPosition();
+	int x = pos.x;
+	int y = pos.y;
 	const bool isMove = (drag.type == RAIL_WMSZ_MOVE);
 	const SDL_Rect start = appWindow->outerRect(); /* position frozen at drag start */
 	/* Preserve server size during move; defer WM snap/tile size sync until loop END to avoid

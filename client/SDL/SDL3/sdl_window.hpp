@@ -153,6 +153,9 @@ class SdlWindow
 	[[nodiscard]] bool topBarMoveAt(float x, float y) const;
 	[[nodiscard]] bool topBarResizeAt(float x, float y) const;
 	[[nodiscard]] SDL_Rect pixelViewport() const;
+	/** Draw for this size in pixels and stretch the result to the window; 0x0 draws for the
+	 * window's own size. */
+	void setContentSize(const SDL_Point& size);
 
   protected:
 	SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect, Uint32 flags);
@@ -196,6 +199,7 @@ class SdlWindow
 	int _gdiTextureH = 0;
 	bool _renderTargetNeedsFullRedraw = false;
 	bool _gdiTextureNeedsFullRedraw = false;
+	SDL_Point _contentSize{};
 	int _initialW = 0;
 	int _initialH = 0;
 	SDL_DisplayID _displayID = 0;

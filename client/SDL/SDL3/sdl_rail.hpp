@@ -21,7 +21,9 @@
 #include <cstdint>
 #include <map>
 #include <atomic>
+#include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -91,10 +93,18 @@ class SdlRail
 	void handleFocus(SDL_WindowID id, bool gained);
 	void handleDisplayChanged(SDL_WindowID id, SDL_DisplayID display);
 	void updateCoordinates();
+	/* How the monitors sent at connect relate to the local displays: server pixels per point, and
+	 * whether they are the usable areas or the whole displays. */
+	void setMonitorShape(float density, bool usable);
+	/* Main thread: the local displays changed, place the windows again. */
+	void noteDisplaysChanged();
 	/* Activate window on server if not already active. */
 	void ensureActive(SDL_WindowID id);
-	/* Rewrite window-local (x,y) to server-absolute; false if id is not a RAIL window. */
-	bool translateToServer(SDL_WindowID id, float& x, float& y);
+	/* Rewrite window-local (x,y) to server-absolute; false if id is not a RAIL window.
+	 * held: a button pressed in the window is still down, or goes up with this event. */
+	bool translateToServer(SDL_WindowID id, float& x, float& y, bool held = false);
+	/* A button goes down in the window: the server may start to drag it. */
+	void notePress(SDL_WindowID id);
 	void notePopupMoved(SDL_WindowID id);
 	/* Record position of last left button-down. */
 	void noteLeftPress(float x, float y)
@@ -162,6 +172,23 @@ class SdlRail
 	SDL_Point _displayShift = { 0, 0 }; /* local display minus server coordinates */
 	SDL_Point _localShift = { 0, 0 };   /* applied to local windows where positions work */
 	SDL_Point _inputOrigin = { 0, 0 };  /* top left of the remote desktop */
+	/* Main thread, caller holds _windowsLock: read the local displays for _displayMap. */
+	void updateDisplayMap();
+	/* Primary monitor (or its usable area) as sendWorkArea() expects it. */
+	[[nodiscard]] bool primaryRect(bool usable, SDL_Rect& rect) const;
+	std::vector<std::pair<SDL_DisplayID, SDL_Rect>> _serverMonitors; /* sent at connect */
+	float _monitorDensity = 1.0f;
+	bool _monitorsUsable = true;
+	std::shared_ptr<const SdlRailDisplayMap> _displayMap; /* nullptr: positions are pixels */
+	bool _displayMapStale = false;
+	/* Pointer position with positionsInPoints; caller holds _windowsLock. */
+	[[nodiscard]] SDL_FPoint pointerToServer(SdlRailWindow& window, const SDL_FPoint& pos,
+	                                         bool held);
+	struct
+	{
+		uint64_t id = 0;
+		SDL_Rect rect{};
+	} _press; /* the window of the last press and where it was; main thread */
 
 	/* --- RAIL server callbacks (static, dispatched to the instance) --- */
 	static UINT server_execute_result(RailClientContext* context,
