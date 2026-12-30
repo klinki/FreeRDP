@@ -50,6 +50,9 @@ typedef enum WINPR_C23_ENUM_TYPE(uint32_t)
 /* Tunnel data held back until the Soft-Sync Request arrives, see drdynvc_receive_tunnel_pdu */
 #define DRDYNVC_MAX_TUNNEL_BACKLOG 4096
 
+/* The newest version of the protocol, and of this implementation ([MS-RDPEDYC] 2.2.1) */
+#define DRDYNVC_MAX_VERSION 3
+
 /* Distinct tunnel types a Soft-Sync Response can name */
 #define DRDYNVC_MAX_SOFT_SYNC_TUNNELS 8
 
@@ -693,7 +696,10 @@ static DVCMAN_CHANNEL* dvcman_channel_new(drdynvcPlugin* drdynvc,
 
 	return channel;
 fail:
-	dvcman_channel_free(channel);
+	/* not dvcman_channel_free: there is no lock yet, and nobody was told of the channel */
+	zgfx_context_free(channel->decompressor);
+	free(channel->channel_name);
+	free(channel);
 	return nullptr;
 }
 
@@ -1726,6 +1732,14 @@ static UINT drdynvc_process_capability_request(drdynvcPlugin* drdynvc, int Sp, i
 		Stream_Read_UINT16(s, drdynvc->PriorityCharge3);
 	}
 
+	/* [MS-RDPEDYC] 2.2.1.2: the response names the version supported here */
+	if (drdynvc->version > DRDYNVC_MAX_VERSION)
+	{
+		WLog_Print(drdynvc->log, WLOG_DEBUG, "server offers version %d, answering %d",
+		           drdynvc->version, DRDYNVC_MAX_VERSION);
+		drdynvc->version = DRDYNVC_MAX_VERSION;
+	}
+
 	status = drdynvc_send_capability_response(drdynvc);
 	drdynvc->state = DRDYNVC_STATE_READY;
 	return status;
@@ -1800,7 +1814,7 @@ static UINT drdynvc_process_create_request(drdynvcPlugin* drdynvc, UINT8 Sp, UIN
 		 * capabilities pdu as it should. When this happens,
 		 * send a capabilities response.
 		 */
-		drdynvc->version = 3;
+		drdynvc->version = DRDYNVC_MAX_VERSION;
 
 		if ((status = drdynvc_send_capability_response(drdynvc)))
 		{
@@ -1834,7 +1848,10 @@ static UINT drdynvc_process_create_request(drdynvcPlugin* drdynvc, UINT8 Sp, UIN
 
 	Stream_Write_UINT8(data_out, (CREATE_REQUEST_PDU << 4) | cbChId);
 	if (!Stream_SetPosition(s, 1))
+	{
+		Stream_Release(data_out);
 		return ERROR_INVALID_DATA;
+	}
 	Stream_Copy(s, data_out, pos - 1);
 
 	channel =
@@ -2220,25 +2237,27 @@ static UINT drdynvc_receive_tunnel_pdu(drdynvcPlugin* drdynvc, wStream* s, UINT3
 	return error;
 }
 
-/* Moves a channel's data to a tunnel, if the channel exists. The lookup and the move happen under
- * the channel table's lock, so the channel cannot go away in between. */
-static void dvcman_move_channel_to_tunnel(drdynvcPlugin* drdynvc, UINT32 channelId,
-                                          UINT32 tunnelType)
+/* A channel Soft-Sync moves to a tunnel. */
+typedef struct
 {
-	WINPR_ASSERT(drdynvc);
-	DVCMAN* dvcman = (DVCMAN*)drdynvc->channel_mgr;
-	WINPR_ASSERT(dvcman);
+	DVCMAN_CHANNEL* channel;
+	UINT32 tunnelType;
+} DVCMAN_CHANNEL_MOVE;
 
-	HashTable_Lock(dvcman->channelsById);
+/* Waits for a message the channel is writing to be out, and holds back the next one. */
+WINPR_ATTR_NODISCARD
+static BOOL dvcman_hold_channel(DVCMAN* dvcman, UINT32 channelId, UINT32 tunnelType,
+                                DVCMAN_CHANNEL_MOVE* move)
+{
+	WINPR_ASSERT(dvcman);
+	WINPR_ASSERT(move);
 	DVCMAN_CHANNEL* channel = HashTable_GetItemValue(dvcman->channelsById, &channelId);
-	if (channel)
-	{
-		dvcman_channel_set_tunnel(channel, tunnelType);
-		WLog_Print(drdynvc->log, WLOG_DEBUG,
-		           "channel %" PRIu32 " (%s) moves to tunnel 0x%08" PRIx32, channelId,
-		           channel->channel_name, tunnelType);
-	}
-	HashTable_Unlock(dvcman->channelsById);
+	if (!channel)
+		return FALSE;
+	EnterCriticalSection(&channel->lock);
+	move->channel = channel;
+	move->tunnelType = tunnelType;
+	return TRUE;
 }
 
 WINPR_ATTR_NODISCARD
@@ -2326,6 +2345,7 @@ static UINT drdynvc_process_soft_sync_request(drdynvcPlugin* drdynvc, wStream* s
 	}
 
 	const size_t lists = Stream_GetPosition(s);
+	size_t channelCount = 0;
 
 	/* A tunnel that is still being set up gets its answer once it is up, or has failed. The
 	 * response must not name a tunnel before the Initiate Multitransport Response for it went
@@ -2341,6 +2361,7 @@ static UINT drdynvc_process_soft_sync_request(drdynvcPlugin* drdynvc, wStream* s
 			if (!Stream_CheckAndLogRequiredLengthOfSize(TAG, s, count, sizeof(UINT32)))
 				return ERROR_INVALID_DATA;
 			Stream_Seek(s, 4ull * count);
+			channelCount += count;
 
 			if (freerdp_multitransport_get_tunnel_state(drdynvc->rdpcontext, tunnelType) ==
 			    FREERDP_MULTITRANSPORT_TUNNEL_PENDING)
@@ -2365,6 +2386,22 @@ static UINT drdynvc_process_soft_sync_request(drdynvcPlugin* drdynvc, wStream* s
 	if (!Stream_SetPosition(s, lists))
 		return ERROR_INVALID_DATA;
 
+	DVCMAN* dvcman = (DVCMAN*)drdynvc->channel_mgr;
+	WINPR_ASSERT(dvcman);
+	DVCMAN_CHANNEL_MOVE* moves = nullptr;
+	size_t moveCount = 0;
+	if (channelCount > 0)
+	{
+		moves = calloc(channelCount, sizeof(DVCMAN_CHANNEL_MOVE));
+		if (!moves)
+			return CHANNEL_RC_NO_MEMORY;
+	}
+
+	/* [MS-RDPEDYC] 3.2.5.3.2: a channel's data takes TCP before the response and the tunnel
+	 * after it. Other threads write to the channels meanwhile, so all of them are held back until
+	 * the response is out. The table stays locked so none of them goes away. */
+	HashTable_Lock(dvcman->channelsById);
+
 	if (flags & SOFT_SYNC_CHANNEL_LIST_PRESENT)
 	{
 		for (UINT16 x = 0; x < numberOfTunnels; x++)
@@ -2378,8 +2415,9 @@ static UINT drdynvc_process_soft_sync_request(drdynvcPlugin* drdynvc, wStream* s
 			for (UINT16 y = 0; y < count; y++)
 			{
 				const UINT32 channelId = Stream_Get_UINT32(s);
-				if (ready)
-					dvcman_move_channel_to_tunnel(drdynvc, channelId, tunnelType);
+				if (ready && (moveCount < channelCount) &&
+				    dvcman_hold_channel(dvcman, channelId, tunnelType, &moves[moveCount]))
+					moveCount++;
 			}
 
 			if (ready && (acceptedCount < ARRAYSIZE(accepted)))
@@ -2402,6 +2440,20 @@ static UINT drdynvc_process_soft_sync_request(drdynvcPlugin* drdynvc, wStream* s
 	           "Soft-Sync: %" PRIu32 " tunnel(s) will carry dynamic channel data", acceptedCount);
 
 	const UINT error = drdynvc_send_soft_sync_response(drdynvc, accepted, acceptedCount);
+	for (size_t x = 0; x < moveCount; x++)
+	{
+		DVCMAN_CHANNEL* channel = moves[x].channel;
+		if (error == CHANNEL_RC_OK)
+		{
+			channel->tunnelType = moves[x].tunnelType;
+			WLog_Print(drdynvc->log, WLOG_DEBUG,
+			           "channel %" PRIu32 " (%s) moves to tunnel 0x%08" PRIx32, channel->channel_id,
+			           channel->channel_name, channel->tunnelType);
+		}
+		LeaveCriticalSection(&channel->lock);
+	}
+	HashTable_Unlock(dvcman->channelsById);
+	free(moves);
 	if (error != CHANNEL_RC_OK)
 		return error;
 
