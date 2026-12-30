@@ -147,7 +147,16 @@ set(SDL_LAUNCHER_BRIDGE_ENABLED OFF)
 if(WITH_LAUNCHER_BRIDGE AND APPLE AND WITH_WINPR_JSON)
   set(SDL_LAUNCHER_BRIDGE_ENABLED ON)
   set(CMAKE_OBJCXX_STANDARD 17)
-  list(APPEND SRCS sdl_launcher.cpp sdl_launcher.hpp sdl_launcher_macos.mm)
+  list(
+    APPEND
+    SRCS
+    sdl_launcher.cpp
+    sdl_launcher.hpp
+    sdl_launcher_arguments.hpp
+    sdl_launcher_options.c
+    sdl_launcher_options.h
+    sdl_launcher_macos.mm
+  )
   list(APPEND LIBS "-framework CoreGraphics" "-framework CoreFoundation" "-framework ColorSync" "-framework ImageIO" "-framework AppKit")
   add_compile_definitions(WITH_SDL_LAUNCHER_BRIDGE)
 endif()
@@ -225,7 +234,7 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
   add_executable(TestSDLRenderWindow test/TestSDLRenderWindow.cpp sdl_window.cpp sdl_utils.cpp)
   # sdl_window.cpp reports window state through the bridge when it is compiled in.
   if(SDL_LAUNCHER_BRIDGE_ENABLED)
-    target_sources(TestSDLRenderWindow PRIVATE sdl_launcher.cpp sdl_launcher_macos.mm)
+    target_sources(TestSDLRenderWindow PRIVATE sdl_launcher.cpp sdl_launcher_options.c sdl_launcher_macos.mm)
   endif()
   target_link_libraries(TestSDLRenderWindow PRIVATE ${LIBS})
   set_target_properties(TestSDLRenderWindow PROPERTIES RUNTIME_OUTPUT_DIRECTORY
@@ -285,6 +294,13 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
                         "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLMonitorScale COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLMonitorScale)
   set_property(TARGET TestSDLMonitorScale PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  add_executable(TestSDLLauncherArguments test/TestSDLLauncherArguments.cpp sdl_launcher_options.c)
+  target_link_libraries(TestSDLLauncherArguments PRIVATE winpr freerdp freerdp-client)
+  set_target_properties(TestSDLLauncherArguments PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                        "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLLauncherArguments COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLLauncherArguments)
+  set_property(TARGET TestSDLLauncherArguments PROPERTY FOLDER "FreeRDP/Client/Test")
 endif()
 
 add_subdirectory(man)
@@ -358,7 +374,7 @@ if(SDL_LAUNCHER_TEST AND APPLE)
   set_tests_properties(TestSDLInputInitialization PROPERTIES TIMEOUT 30)
 endif()
 if(SDL_LAUNCHER_BRIDGE_ENABLED AND SDL_LAUNCHER_TEST)
-  add_executable(TestSDLLauncherTransport test/TestSDLLauncherTransport.cpp sdl_launcher.cpp sdl_launcher_macos.mm)
+  add_executable(TestSDLLauncherTransport test/TestSDLLauncherTransport.cpp sdl_launcher.cpp sdl_launcher_options.c sdl_launcher_macos.mm)
   target_link_libraries(TestSDLLauncherTransport PRIVATE winpr freerdp freerdp-client Threads::Threads
                         SDL3::SDL3 "-framework CoreGraphics" "-framework CoreFoundation" "-framework ColorSync" "-framework ImageIO" "-framework AppKit")
   add_test(NAME TestSDLLauncherTransport COMMAND TestSDLLauncherTransport)

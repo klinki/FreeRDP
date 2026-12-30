@@ -560,6 +560,90 @@ namespace
 		free(domain);
 		free(password);
 	}
+	// Self signed certificate for this test, its key does not exist anymore.
+	constexpr const char* certificatePEM =
+	    "-----BEGIN CERTIFICATE-----\n"
+	    "MIIBhDCCASugAwIBAgIUaU22Rb4s9lr+YUkP2DNpyvuLuXQwCgYIKoZIzj0EAwIw\n"
+	    "GDEWMBQGA1UEAwwNbGF1bmNoZXIudGVzdDAeFw0yNjEyMzAxNDQzNDVaFw0zNjEy\n"
+	    "MjcxNDQzNDVaMBgxFjAUBgNVBAMMDWxhdW5jaGVyLnRlc3QwWTATBgcqhkjOPQIB\n"
+	    "BggqhkjOPQMBBwNCAASGDzfmnxVscSAemTE8V639PWdDCo6Pgqi8NPXjhpmwxAlR\n"
+	    "We9AjbW5ORZ1NEpI5Y4LFmfDhgTjPc1GkzTxCoBso1MwUTAdBgNVHQ4EFgQUVjjk\n"
+	    "m5sfrf8Sr3si56IgEYfkvw4wHwYDVR0jBBgwFoAUVjjkm5sfrf8Sr3si56IgEYfk\n"
+	    "vw4wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBv4NklV5aEj77w\n"
+	    "YZi2QD7yps109r5lzQfOxDIyz/1SDwIgMHywO3f/HAmdDc+3SWkRuQFwOOb5m8qR\n"
+	    "JSrX8Ga4/e0=\n"
+	    "-----END CERTIFICATE-----\n";
+	constexpr const char* certificateFingerprint =
+	    "93:ca:de:ec:f0:85:03:f3:da:b1:e8:bf:2d:22:ef:27:"
+	    "e6:31:f3:d2:ba:b2:de:40:bb:fb:48:67:cc:4b:30:a1";
+	void certificateReasons()
+	{
+		struct Reason
+		{
+			DWORD flag;
+			const char* field;
+		};
+		const Reason reasons[] = { { 0, "" },
+			                       { VERIFY_CERT_FLAG_MISMATCH, "hostnameMismatch" },
+			                       { VERIFY_CERT_FLAG_GATEWAY, "gateway" },
+			                       { VERIFY_CERT_FLAG_REDIRECT, "redirect" } };
+		for (const auto& reason : reasons)
+		{
+			Connection c;
+			auto cert = std::async(std::launch::async,
+			                       [&]
+			                       {
+				                       return c.bridge->certificate(
+				                           "localhost", 3389, "test", "subject", "issuer",
+				                           certificatePEM, nullptr, nullptr, nullptr,
+				                           reason.flag | VERIFY_CERT_FLAG_FP_IS_PEM);
+			                       });
+			const auto request = c.next();
+			// answer before the checks, a failing one would wait for the decision otherwise
+			c.command("certificate_response", ",\"requestId\":\"" +
+			                                      getString(request.get(), "requestId") +
+			                                      "\",\"decision\":\"accept_permanently\"");
+			require(cert.get() == 1, "Permanent certificate decision mapped incorrectly");
+			require(getString(request.get(), "type") == "certificate_request" &&
+			            getString(request.get(), "kind") == "unknown" &&
+			            getString(request.get(), "fingerprint") == certificateFingerprint,
+			        "Certificate request without the fingerprint");
+			for (const auto& other : reasons)
+			{
+				if (!other.flag)
+					continue;
+				const auto value =
+				    WINPR_JSON_GetObjectItemCaseSensitive(request.get(), other.field);
+				require(WINPR_JSON_IsBool(value) &&
+				            (WINPR_JSON_IsTrue(value) != 0) == (other.flag == reason.flag),
+				        "Certificate request with a wrong reason");
+			}
+		}
+	}
+	void unreadableCertificate()
+	{
+		Connection c;
+		for (const auto fingerprint : { static_cast<const char*>(nullptr), "", "not a certificate" })
+		{
+			auto cert = std::async(std::launch::async,
+			                       [&]
+			                       {
+				                       return c.bridge->certificate(
+				                           "localhost", 3389, "test", "subject", "issuer",
+				                           fingerprint, "oldSubject", "oldIssuer", certificatePEM,
+				                           VERIFY_CERT_FLAG_FP_IS_PEM);
+			                       });
+			if (cert.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+				c.bridge->cancel();
+			require(cert.get() == 0 && !c.bridge->cancelled(),
+			        "Certificate without a fingerprint was not rejected right away");
+		}
+		// nobody was asked, the next message is this one
+		c.bridge->state("connected");
+		const auto event = c.next();
+		require(getString(event.get(), "type") == "state" && !c.bridge->cancelled(),
+		        "Launcher was asked about a certificate without a fingerprint");
+	}
 	void malformedAndVersion()
 	{
 		for (const auto& invalid :
@@ -710,6 +794,8 @@ int main()
 		tlsSecretsOptions();
 		promptAndStaleResponse();
 		concurrentPromptsAndCertificate();
+		certificateReasons();
+		unreadableCertificate();
 		malformedAndVersion();
 		focusKeepsMaximizedWindows();
 		lifecycle();

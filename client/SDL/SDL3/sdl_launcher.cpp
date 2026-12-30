@@ -3,6 +3,7 @@
  * Copyright 2026 FreeRDP contributors. Licensed under Apache-2.0.
  */
 #include "sdl_launcher.hpp"
+#include "sdl_launcher_arguments.hpp"
 #include "sdl_context.hpp"
 #include "sdl_utils.hpp"
 #include <CoreGraphics/CoreGraphics.h>
@@ -29,6 +30,7 @@
 #include <openssl/opensslv.h>
 #endif
 #include <freerdp/error.h>
+#include <freerdp/log.h>
 #include <freerdp/crypto/certificate.h>
 
 namespace
@@ -181,75 +183,6 @@ namespace
 		freerdp_certificate_free(cert);
 		return result;
 	}
-	// Password and bridge overrides are never accepted as FreeRDP arguments in managed mode.
-	bool allowedArgument(const std::string& value)
-	{
-		if (value.empty() || (value.front() != '/' && value.front() != '+' && value.front() != '-'))
-			return false; // No .rdp files, response files, positional paths, or embedded
-			              // credentials.
-		const auto begin = value.find_first_not_of("/+-");
-		const auto separator = value.find_first_of(":=", begin);
-		if (begin == std::string::npos)
-			return false;
-		auto key = value.substr(begin, separator - begin);
-		std::transform(key.begin(), key.end(), key.begin(),
-		               [](unsigned char c) { return std::tolower(c); });
-		const char* blocked[] = { "p",
-			                      "password",
-			                      "gp",
-			                      "gateway",
-			                      "g",
-			                      "pth",
-			                      "from-stdin",
-			                      "args-from",
-			                      "credentials-delegation",
-			                      "reconnect-cookie",
-			                      "assistance",
-			                      "gat",
-			                      "proxy",
-			                      "auth-only",
-			                      "smartcard",
-			                      "smartcard-logon",
-			                      "aad",
-			                      "azure",
-			                      "remote-app",
-			                      "app",
-			                      "load-balance-info",
-			                      "tune",
-			                      "cert",
-			                      "cert-ignore",
-			                      "cert-tofu",
-			                      "cert-name",
-			                      "cert-deny",
-			                      "sec-ext",
-			                      "restricted-admin",
-			                      "restrictedadmin",
-			                      "remote-credential-guard",
-			                      "authentication",
-			                      "force-console-callbacks",
-			                      "list",
-			                      "help",
-			                      "version",
-			                      "buildconfig",
-			                      "monitors",
-			                      "sdl-monitor-scale",
-			                      "launcher-fd",
-			                      "launcher-session",
-			                      "log-level",
-			                      "log-filters",
-			                      "tls-secrets-file" };
-		for (const auto entry : blocked)
-			if (key == entry)
-				return false;
-		std::string options = separator == std::string::npos ? "" : value.substr(separator + 1);
-		std::transform(options.begin(), options.end(), options.begin(),
-		               [](unsigned char c) { return std::tolower(c); });
-		if ((key == "sec" && (options.find("ext") != std::string::npos ||
-		                      options.find("aad") != std::string::npos)) ||
-		    (key == "tls" && options.find("secrets") != std::string::npos))
-			return false;
-		return key.rfind("launcher", 0) != 0;
-	}
 }
 
 SdlLauncher::SdlLauncher(int fd, std::string sessionId, rdpContext* context)
@@ -272,7 +205,11 @@ SdlLauncher::~SdlLauncher()
 		_condition.wait_for(lock, std::chrono::milliseconds(750),
 		                    [&] { return _outbound.empty() && !_windowGeometryPending && !_writing; });
 	}
-	_closing = true;
+	{
+		// Without the lock a worker between its check and its wait would miss the notification.
+		std::lock_guard lock(_mutex);
+		_closing = true;
+	}
 	_condition.notify_all();
 	shutdown(_fd, SHUT_RDWR);
 	if (_reader.joinable())
@@ -857,7 +794,7 @@ bool SdlLauncher::prepare(std::vector<std::string>& arguments, std::string& erro
 	for (size_t i = 0; i < WINPR_JSON_GetArraySize(args); i++)
 	{
 		auto value = WINPR_JSON_GetStringValue(WINPR_JSON_GetArrayItem(args, i));
-		if (!value || strlen(value) > 8192 || !allowedArgument(value))
+		if (!value || strlen(value) > 8192 || !sdlLauncherAllowsArgument(value))
 		{
 			error = "Unsupported or unsafe launcher argument";
 			return false;
@@ -1001,6 +938,13 @@ DWORD SdlLauncher::certificate(const char* host, UINT16 port, const char* common
                                const char* oldSubject, const char* oldIssuer,
                                const char* oldFingerprint, DWORD flags)
 {
+	// Without a fingerprint there is nothing to base a decision on, let alone a permanent one.
+	const auto print = thumbprint(fingerprint, flags);
+	if (print.empty())
+	{
+		WLog_ERR(CLIENT_TAG("sdl.launcher"), "rejecting a certificate without a valid fingerprint");
+		return 0;
+	}
 	auto event = message("certificate_request");
 	text(event.get(), "kind", oldFingerprint ? "changed" : "unknown");
 	text(event.get(), "host", host);
@@ -1008,7 +952,10 @@ DWORD SdlLauncher::certificate(const char* host, UINT16 port, const char* common
 	text(event.get(), "commonName", commonName);
 	text(event.get(), "subject", subject);
 	text(event.get(), "issuer", issuer);
-	text(event.get(), "fingerprint", thumbprint(fingerprint, flags).c_str());
+	text(event.get(), "fingerprint", print.c_str());
+	boolean(event.get(), "hostnameMismatch", (flags & VERIFY_CERT_FLAG_MISMATCH) != 0);
+	boolean(event.get(), "gateway", (flags & VERIFY_CERT_FLAG_GATEWAY) != 0);
+	boolean(event.get(), "redirect", (flags & VERIFY_CERT_FLAG_REDIRECT) != 0);
 	if (oldFingerprint)
 	{
 		text(event.get(), "oldSubject", oldSubject);
