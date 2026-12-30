@@ -14,7 +14,7 @@ file, or any other argument exits nonzero with no stdout. In a bridge-enabled
 build it writes exactly one JSON object and a newline to stdout, then exits 0:
 
 ```json
-{"schemaVersion":1,"client":"sdl3","engineVersion":"3.31.2-dev0","bridgeProtocolVersion":1,"capabilities":["auth","certificate","focus","retry","display_uuid","per_monitor_scaling","dynamic_resolution","multimon","close_confirmation","session_thumbnail","dock_accessory","primary_monitor","reverse_mouse_wheel","performance_monitoring","performance_overlay_styles","window_geometry","screen_refresh","screen_refresh_modes","remote_app","tls_keylog"]}
+{"schemaVersion":1,"client":"sdl3","engineVersion":"3.31.2-dev0","bridgeProtocolVersion":1,"capabilities":["auth","certificate","focus","retry","display_uuid","per_monitor_scaling","dynamic_resolution","multimon","close_confirmation","session_thumbnail","dock_accessory","primary_monitor","reverse_mouse_wheel","performance_monitoring","performance_overlay_styles","window_geometry","screen_refresh","screen_refresh_modes","remote_app","remote_app_open","tls_keylog"]}
 ```
 
 `engineVersion` is the build's actual `freerdp_get_version_string()` value. The
@@ -287,7 +287,35 @@ Closing the last window of the app lets the server sign out, which is
 `remote_logoff`. Close on an app window closes that window on the server and sends no
 `close_request`; Quit still does.
 
-Display selections, scale and automatic reconnect work as for a desktop.
+### Further apps in the same session
+
+A client advertising `remote_app_open` opens more apps in a session started with
+`remoteApp`. They share its Windows session, so they do not sign in again and do not
+end each other:
+
+```json
+{"v":1,"type":"open_app","sessionId":"…","requestId":"…","remoteApp":{"program":"||calc"}}
+```
+
+`remoteApp` has the fields and limits of `start.remoteApp`. `requestId` is required and
+at most 128 bytes. The client answers each request once with `remote_app_result`,
+holding the `requestId`, `remoteAppResult` (`execResult`, 0 when the app started) and
+`remoteAppError` (`rawResult`). A refused further app does not end the session.
+
+Requests wait until the first app was requested, and while the client reconnects. At
+most 32 can wait. An answer is missing if the connection is lost before the server
+sends it. A request without a valid `requestId` or app, in a session without
+`remoteApp`, or beyond the limit is a protocol error and ends the session.
+
+### Automatic reconnect
+
+If the first app was started and the server still announces app windows after an
+automatic reconnect, the client shows them and starts nothing. Otherwise it starts the
+app of `start.remoteApp` again; further apps are not reopened.
+
+### Differences from a desktop
+
+Display selections and scale work as for a desktop.
 `window_geometry` is not reported and thumbnails show no app window, since the app
 is not drawn on the desktop.
 

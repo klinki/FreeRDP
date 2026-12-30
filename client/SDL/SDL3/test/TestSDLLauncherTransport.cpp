@@ -492,6 +492,50 @@ namespace
 			require(getString(c.next().get(), "outcome") == "cancelled",
 			        "Closing the session was reported as a refused app");
 		}
+		{
+			// Further apps keep their order; requests for a session without an app end it.
+			Connection c;
+			require(start(c, ",\"remoteApp\":{\"program\":\"||notepad\"}", error),
+			        "Remote app rejected");
+			c.command("open_app", ",\"requestId\":\"one\",\"remoteApp\":{\"program\":\"||calc\","
+			                      "\"arguments\":\"1\",\"workingDirectory\":\"C:\\\\\"}");
+			c.command("open_app", ",\"requestId\":\"two\",\"remoteApp\":{\"program\":\"||word\"}");
+			std::vector<SdlLauncher::RemoteAppRequest> requests;
+			for (int i = 0; i < 200 && requests.size() < 2; i++)
+			{
+				for (auto& request : c.bridge->takeRemoteAppRequests())
+					requests.push_back(std::move(request));
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			require(requests.size() == 2 && requests[0].id == "one" &&
+			            requests[0].app.program == "||calc" && requests[0].app.arguments == "1" &&
+			            requests[0].app.workingDirectory == "C:\\" && requests[1].id == "two" &&
+			            requests[1].app.program == "||word",
+			        "Further apps were lost or changed");
+			c.bridge->remoteAppResult("two", 3, 21);
+			std::ignore = c.next(); // hello
+			auto result = c.next();
+			require(getString(result.get(), "type") == "remote_app_result" &&
+			            getString(result.get(), "requestId") == "two" &&
+			            WINPR_JSON_GetNumberValue(WINPR_JSON_GetObjectItemCaseSensitive(
+			                result.get(), "remoteAppResult")) == 3 &&
+			            WINPR_JSON_GetNumberValue(WINPR_JSON_GetObjectItemCaseSensitive(
+			                result.get(), "remoteAppError")) == 21 &&
+			            !c.bridge->cancelled(),
+			        "Result of a further app differs");
+		}
+		for (const bool desktop : { true, false })
+		{
+			Connection c;
+			require(start(c, desktop ? "" : ",\"remoteApp\":{\"program\":\"||notepad\"}", error),
+			        "Session rejected");
+			c.command("open_app", desktop
+			                          ? ",\"requestId\":\"one\",\"remoteApp\":{\"program\":\"||calc\"}"
+			                          : ",\"requestId\":\"one\",\"remoteApp\":{\"program\":\"\"}");
+			for (int i = 0; i < 200 && !c.bridge->cancelled(); i++)
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			require(c.bridge->cancelled(), "Invalid request for a further app accepted");
+		}
 		const std::string longPath(261, 'a'), longArguments(8001, 'a');
 		for (const auto& app :
 		     { std::string("null"), std::string("\"notepad\""), std::string("{}"),

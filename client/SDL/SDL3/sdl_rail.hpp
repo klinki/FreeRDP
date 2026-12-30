@@ -24,6 +24,8 @@
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <deque>
+#include <string>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -65,6 +67,11 @@ class SdlRail
 	{
 		return _enabled;
 	}
+
+#ifdef WITH_SDL_LAUNCHER_BRIDGE
+	/* Main thread: start the further apps the launcher asked for, once the session can. */
+	void serviceRemoteApps();
+#endif
 
 	/* Main thread: whether the desktop window may show; before the RemoteApp starts, only
 	 * for a logon dialog or a slow start. */
@@ -246,6 +253,15 @@ class SdlRail
 	std::atomic<bool> _enabled = false;
 	bool _refreshSent = false; /* one full RefreshRect per connection, at first window realize */
 	std::atomic<bool> _appStarted = false;
+	/* The server started the app in this or an earlier connection of this client. */
+	std::atomic<bool> _appAccepted = false;
+	/* Apps started for the launcher whose result is still due, guarded by _windowsLock. */
+	struct PendingApp
+	{
+		std::string id; /* launcher request, empty for the app the session was opened with */
+		std::string program;
+	};
+	std::deque<PendingApp> _pendingApps;
 	/* The desktop window may show: RAIL started, a logon prompt, or the hold ran out. */
 	std::atomic<bool> _desktopReleased = false;
 	std::atomic<uint64_t> _desktopHoldUntil = 0; /* end of the logon desktop hold (ticks) */

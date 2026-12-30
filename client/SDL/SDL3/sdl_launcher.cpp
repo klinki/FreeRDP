@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <optional>
+#include <utility>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -45,7 +47,7 @@ namespace
 		"auth", "certificate", "focus", "retry", "display_uuid", "per_monitor_scaling",
 		"dynamic_resolution", "multimon", "close_confirmation", "session_thumbnail",
 		"dock_accessory", "primary_monitor", "reverse_mouse_wheel", "performance_monitoring", "performance_overlay_styles", "window_geometry", "screen_refresh", "screen_refresh_modes",
-		"remote_app"
+		"remote_app", "remote_app_open"
 	};
 	// The nonconnecting query and the live handshake must advertise the same features.
 	bool addCapabilities(WINPR_JSON* message)
@@ -198,6 +200,17 @@ namespace
 		return value.size() <= limit &&
 		       std::none_of(value.begin(), value.end(),
 		                    [](unsigned char c) { return c < 0x20 || c == 0x7F; });
+	}
+	std::optional<SdlLauncher::RemoteApp> remoteAppFrom(WINPR_JSON* object)
+	{
+		SdlLauncher::RemoteApp app;
+		if (!WINPR_JSON_IsObject(object) ||
+		    !remoteAppText(object, "program", remoteAppPathLength, app.program) ||
+		    !remoteAppText(object, "arguments", remoteAppArgumentsLength, app.arguments) ||
+		    !remoteAppText(object, "workingDirectory", remoteAppPathLength, app.workingDirectory) ||
+		    app.program.empty())
+			return std::nullopt;
+		return app;
 	}
 	// Password and bridge overrides are never accepted as FreeRDP arguments in managed mode.
 	bool allowedArgument(const std::string& value)
@@ -502,6 +515,23 @@ bool SdlLauncher::receive(Json event)
 		_focus = true;
 		return true;
 	}
+	if (type == "open_app")
+	{
+		constexpr size_t maxRequests = 32;
+		auto app = remoteAppFrom(item(event.get(), "remoteApp"));
+		const auto id = str(event.get(), "requestId");
+		{
+			std::lock_guard lock(_mutex);
+			if (!app || id.empty() || id.size() > 128 || !_remoteAppSession ||
+			    _remoteAppRequests.size() >= maxRequests)
+				return false;
+			_remoteAppRequests.push_back({ id, std::move(*app) });
+		}
+		SDL_Event wake = {};
+		wake.type = SDL_EVENT_USER_UPDATE;
+		std::ignore = SDL_PushEvent(&wake); // The main loop starts the app.
+		return true;
+	}
 	if (type == "close_response")
 	{
 		bool accepted = false;
@@ -577,6 +607,7 @@ bool SdlLauncher::receive(Json event)
 		_reverseMouseWheel = WINPR_JSON_IsTrue(reverseWheel);
 		_rememberWindowSize = WINPR_JSON_IsTrue(remember);
 		_started = true;
+		_remoteAppSession = item(event.get(), "remoteApp") != nullptr;
 		_start = std::move(event);
 	}
 	else if (type == "auth_response" || type == "certificate_response")
@@ -874,18 +905,12 @@ bool SdlLauncher::prepare(std::vector<std::string>& arguments, std::string& erro
 	}
 	if (const auto app = item(start.get(), "remoteApp"))
 	{
-		RemoteApp remoteApp;
-		if (!WINPR_JSON_IsObject(app) ||
-		    !remoteAppText(app, "program", remoteAppPathLength, remoteApp.program) ||
-		    !remoteAppText(app, "arguments", remoteAppArgumentsLength, remoteApp.arguments) ||
-		    !remoteAppText(app, "workingDirectory", remoteAppPathLength,
-		                   remoteApp.workingDirectory) ||
-		    remoteApp.program.empty())
+		_remoteApp = remoteAppFrom(app);
+		if (!_remoteApp)
 		{
 			error = "Invalid remote app";
 			return false;
 		}
-		_remoteApp = std::move(remoteApp);
 	}
 	for (size_t i = 0; i < WINPR_JSON_GetArraySize(args); i++)
 	{
@@ -1014,6 +1039,21 @@ void SdlLauncher::remoteAppRefused(UINT16 execResult, UINT32 rawResult)
 	std::lock_guard lock(_mutex);
 	if (!_remoteAppRefusal)
 		_remoteAppRefusal = { execResult, rawResult };
+}
+std::vector<SdlLauncher::RemoteAppRequest> SdlLauncher::takeRemoteAppRequests()
+{
+	std::lock_guard lock(_mutex);
+	return std::exchange(_remoteAppRequests, {});
+}
+void SdlLauncher::remoteAppResult(const std::string& id, UINT16 execResult, UINT32 rawResult)
+{
+	if (_cancelled || _terminal)
+		return;
+	auto event = message("remote_app_result");
+	text(event.get(), "requestId", id.c_str());
+	number(event.get(), "remoteAppResult", execResult);
+	number(event.get(), "remoteAppError", rawResult);
+	std::ignore = send(std::move(event));
 }
 bool SdlLauncher::authenticate(char** username, char** password, char** domain,
                                rdp_auth_reason reason, bool rejected)

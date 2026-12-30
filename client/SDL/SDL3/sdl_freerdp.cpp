@@ -185,6 +185,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 			if (auto bridge = SdlLauncher::active())
 			{
 				bridge->serviceFocus();
+				sdl->getRailChannelContext().serviceRemoteApps();
 				sdl->requestScreenRefreshModes(bridge->takeScreenRefreshRequests());
 				sdl->servicePerformance();
 			}
@@ -198,6 +199,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 				if (auto bridge = SdlLauncher::active())
 				{
 					bridge->serviceFocus();
+					sdl->getRailChannelContext().serviceRemoteApps();
 					sdl->requestScreenRefreshModes(bridge->takeScreenRefreshRequests());
 					sdl->servicePerformance();
 				}

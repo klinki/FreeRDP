@@ -23,6 +23,17 @@ class SdlLauncher
 {
   public:
 	using Json = std::unique_ptr<WINPR_JSON, decltype(&WINPR_JSON_Delete)>;
+	struct RemoteApp
+	{
+		std::string program;
+		std::string arguments;
+		std::string workingDirectory;
+	};
+	struct RemoteAppRequest
+	{
+		std::string id;
+		RemoteApp app;
+	};
 	SdlLauncher(int fd, std::string sessionId, rdpContext* context);
 	~SdlLauncher();
 	SdlLauncher(const SdlLauncher&) = delete;
@@ -41,6 +52,9 @@ class SdlLauncher
 	bool applyRemoteApp(rdpSettings* settings, std::string& error) const;
 	// The server did not start the app (TS_RAIL_ORDER_EXEC_RESULT). The session ends with this.
 	void remoteAppRefused(UINT16 execResult, UINT32 rawResult);
+	// Further apps for the running session, in the order the launcher asked for them.
+	std::vector<RemoteAppRequest> takeRemoteAppRequests();
+	void remoteAppResult(const std::string& id, UINT16 execResult, UINT32 rawResult);
 	bool authenticate(char** username, char** password, char** domain, rdp_auth_reason reason,
 	                  bool rejected = false);
 	DWORD certificate(const char* host, UINT16 port, const char* commonName, const char* subject,
@@ -94,13 +108,9 @@ class SdlLauncher
 	int _fd;
 	std::string _sessionId;
 	std::string _tlsSecretsFile;
-	struct RemoteApp
-	{
-		std::string program;
-		std::string arguments;
-		std::string workingDirectory;
-	};
 	std::optional<RemoteApp> _remoteApp;
+	std::vector<RemoteAppRequest> _remoteAppRequests; // guarded by _mutex
+	bool _remoteAppSession = false;                   // guarded by _mutex
 	std::optional<std::pair<UINT16, UINT32>> _remoteAppRefusal; // guarded by _mutex
 	std::vector<SdlMonitorSelection> _displaySelections;
 	rdpContext* _context;

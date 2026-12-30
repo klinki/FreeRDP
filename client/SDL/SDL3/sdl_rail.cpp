@@ -1103,6 +1103,7 @@ bool SdlRail::uninit(WINPR_ATTR_UNUSED RailClientContext* rail)
 	std::unique_lock lock(_windowsLock);
 	_refreshSent = false;
 	_appStarted = false;
+	_pendingApps.clear();
 	/* Reset session and move state on reconnect. */
 	_localMove = {};
 	_sessionMargins = {};
@@ -1146,6 +1147,34 @@ void SdlRail::registerUpdateCallbacks(rdpUpdate* update)
 
 /* --- server callbacks --- */
 
+#ifdef WITH_SDL_LAUNCHER_BRIDGE
+void SdlRail::serviceRemoteApps()
+{
+	auto* launcher = SdlLauncher::active();
+	if (!launcher || !_appStarted)
+		return;
+	std::unique_lock lock(_windowsLock);
+	if (!_rail || !_rail->ClientExecute)
+		return;
+	for (const auto& request : launcher->takeRemoteAppRequests())
+	{
+		const auto optional = [](const std::string& value)
+		{ return value.empty() ? nullptr : value.c_str(); };
+		RAIL_EXEC_ORDER exec = {};
+		exec.RemoteApplicationProgram = request.app.program.c_str();
+		exec.RemoteApplicationArguments = optional(request.app.arguments);
+		exec.RemoteApplicationWorkingDir = optional(request.app.workingDirectory);
+		_pendingApps.push_back({ request.id, request.app.program });
+		const UINT rc = _rail->ClientExecute(_rail, &exec);
+		if (rc != CHANNEL_RC_OK)
+		{
+			_pendingApps.pop_back();
+			launcher->remoteAppResult(request.id, RAIL_EXEC_E_FAIL, rc);
+		}
+	}
+}
+#endif
+
 UINT SdlRail::server_execute_result(RailClientContext* context,
                                     const RAIL_EXEC_RESULT_ORDER* execResult)
 {
@@ -1154,6 +1183,40 @@ UINT SdlRail::server_execute_result(RailClientContext* context,
 	auto rail = static_cast<SdlRail*>(context->custom);
 	if (!rail)
 		return CHANNEL_RC_OK; /* late order after disconnect */
+
+	/* Results name the program and normally come in the order of the requests. */
+	PendingApp app;
+	{
+		const auto& file = execResult->exeOrFile;
+		char* name = file.string ? ConvertWCharNToUtf8Alloc(
+		                               reinterpret_cast<const WCHAR*>(file.string),
+		                               file.length / sizeof(WCHAR), nullptr)
+		                         : nullptr;
+		std::unique_lock lock(rail->_windowsLock);
+		auto it = std::find_if(rail->_pendingApps.begin(), rail->_pendingApps.end(),
+		                       [name](const PendingApp& pending)
+		                       { return name && (_stricmp(pending.program.c_str(), name) == 0); });
+		free(name);
+		if (it == rail->_pendingApps.end())
+			it = rail->_pendingApps.begin();
+		if (it != rail->_pendingApps.end())
+		{
+			app = std::move(*it);
+			rail->_pendingApps.erase(it);
+		}
+	}
+#ifdef WITH_SDL_LAUNCHER_BRIDGE
+	if (!app.id.empty())
+	{
+		/* The session goes on with its other apps when this one does not start. */
+		if (execResult->execResult != RAIL_EXEC_S_OK)
+			WLog_WARN(TAG, "RAIL exec error of a further app: execResult=0x%04" PRIx16,
+			          execResult->execResult);
+		if (auto* launcher = SdlLauncher::active())
+			launcher->remoteAppResult(app.id, execResult->execResult, execResult->rawResult);
+		return CHANNEL_RC_OK;
+	}
+#endif
 
 	if (execResult->execResult != RAIL_EXEC_S_OK)
 	{
@@ -1168,6 +1231,7 @@ UINT SdlRail::server_execute_result(RailClientContext* context,
 	else
 	{
 		WLog_DBG(TAG, "RemoteApp exec OK, enabling RAIL mode");
+		rail->_appAccepted = true;
 		rail->enableRemoteAppMode(true);
 	}
 	return CHANNEL_RC_OK;
@@ -2156,10 +2220,28 @@ BOOL SdlRail::monitored_desktop(rdpContext* context, const WINDOW_ORDER_INFO* or
 		/* ARC_COMPLETED also follows every secure desktop (UAC): start the app only once. */
 		if (app && (strnlen(app, 1) > 0) && !rail->_appStarted)
 		{
-			WLog_DBG(TAG, "RAIL mode enabled (monitored desktop); launching '%s'", app);
-			if (client_rail_server_start_cmd(rail->_rail) != CHANNEL_RC_OK)
+			/* After an automatic reconnect the session usually still runs its apps and has
+			 * announced their windows by now. Starting the app would open it a second time. */
+			bool running = false;
 			{
-				WLog_ERR(TAG, "client_rail_server_start_cmd failed for '%s'", app);
+				std::unique_lock lock(rail->_windowsLock);
+				running = rail->_appAccepted &&
+				          std::any_of(rail->_windows.begin(), rail->_windows.end(),
+				                      [](const auto& entry)
+				                      {
+					                      const SdlRailWindow& win = entry.second;
+					                      return !win.isDeleted() && win.activatable();
+				                      });
+				if (!running)
+					rail->_pendingApps.push_back({ {}, app });
+			}
+			WLog_DBG(TAG, "RAIL mode enabled (monitored desktop); %s '%s'",
+			         running ? "still running:" : "launching", app);
+			const UINT rc = running ? client_rail_server_start_session(rail->_rail)
+			                        : client_rail_server_start_cmd(rail->_rail);
+			if (rc != CHANNEL_RC_OK)
+			{
+				WLog_ERR(TAG, "Starting the RemoteApp session failed for '%s'", app);
 				return FALSE;
 			}
 			rail->_appStarted = true;
