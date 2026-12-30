@@ -22,7 +22,7 @@ UINT rail_send_client_status(RailClientContext* context)
 		clientStatus.flags &= ~TS_RAIL_CLIENTSTATUS_AUTORECONNECT;
 	return context->ClientInformation(context, &clientStatus);
 }
-UINT client_rail_server_start_cmd(RailClientContext* context)
+UINT client_rail_server_start_session(RailClientContext* context)
 {
 	WINPR_ASSERT(context);
 	railPlugin* rail = context->handle;
@@ -63,10 +63,18 @@ UINT client_rail_server_start_cmd(RailClientContext* context)
 		.workArea.bottom = WINPR_ASSERTING_INT_CAST(UINT16, h)
 	};
 
-	status = context->ClientSystemParam(context, &sysparam);
+	return context->ClientSystemParam(context, &sysparam);
+}
 
+UINT client_rail_server_start_cmd(RailClientContext* context)
+{
+	const UINT status = client_rail_server_start_session(context);
 	if (status != CHANNEL_RC_OK)
 		return status;
+
+	railPlugin* rail = context->handle;
+	WINPR_ASSERT(rail);
+	const rdpSettings* settings = rail->rdpcontext->settings;
 
 	const char* RemoteApplicationFile =
 	    freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationFile);
@@ -88,6 +96,9 @@ UINT client_rail_server_start_cmd(RailClientContext* context)
 	exec.RemoteApplicationProgram =
 	    freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationProgram);
 	exec.RemoteApplicationWorkingDir =
-	    freerdp_settings_get_string(settings, FreeRDP_ShellWorkingDirectory);
+	    freerdp_settings_get_string(settings, FreeRDP_RemoteApplicationWorkingDir);
+	if (!exec.RemoteApplicationWorkingDir)
+		exec.RemoteApplicationWorkingDir =
+		    freerdp_settings_get_string(settings, FreeRDP_ShellWorkingDirectory);
 	return context->ClientExecute(context, &exec);
 }

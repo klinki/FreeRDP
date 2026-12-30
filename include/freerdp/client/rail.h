@@ -156,6 +156,13 @@ extern "C"
 		WINPR_ATTR_NODISCARD pcRailClientCaretBlinkRate ClientCaretBlinkRate;
 	};
 
+	/** Send the client status and system parameters of a new connection without starting an app,
+	 *  for a session whose apps are still running.
+	 *  @since version 3.33.0 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API UINT client_rail_server_start_session(RailClientContext* context);
+
+	/** Like client_rail_server_start_session, then start the app of the settings. */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API UINT client_rail_server_start_cmd(RailClientContext* context);
 
