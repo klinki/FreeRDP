@@ -115,7 +115,22 @@ static BOOL smartcard_ndr_pointer_read_(wLog* log, wStream* s, UINT32* index, UI
 	return TRUE;
 }
 
-WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_ex(wLog* log, wStream* s, BYTE** data,
+/* The pointers are members of the packed structures of freerdp/channels/scard.h, so they need not
+ * be aligned. void* keeps the compiler from assuming that they are. */
+WINPR_ATTR_NODISCARD static void* smartcard_load_pointer(const void* where)
+{
+	void* value = nullptr;
+	memcpy((void*)&value, where, sizeof(value));
+	return value;
+}
+
+static void smartcard_store_pointer(void* where, const void* value)
+{
+	memcpy(where, (const void*)&value, sizeof(value));
+}
+
+/* data points to a pointer of any type */
+WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_ex(wLog* log, wStream* s, void* data,
                                                        size_t min, size_t elementSize,
                                                        const ndr_ptr_t type, size_t* plen)
 {
@@ -125,7 +140,7 @@ WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_ex(wLog* log, wStream* s, BY
 	void* r = nullptr;
 	size_t required = 0;
 
-	*data = nullptr;
+	smartcard_store_pointer(data, nullptr);
 	if (plen)
 		*plen = 0;
 
@@ -210,13 +225,13 @@ WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_ex(wLog* log, wStream* s, BY
 		free(r);
 		return STATUS_INVALID_PARAMETER;
 	}
-	*data = r;
+	smartcard_store_pointer(data, r);
 	if (plen)
 		*plen = len; /* payload bytes only, excluding the NDR alignment padding */
 	return STATUS_SUCCESS;
 }
 
-WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read(wLog* log, wStream* s, BYTE** data, size_t min,
+WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read(wLog* log, wStream* s, void* data, size_t min,
                                                     size_t elementSize, const ndr_ptr_t type)
 {
 	return smartcard_ndr_read_ex(log, s, data, min, elementSize, type, nullptr);
@@ -323,27 +338,21 @@ WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_state(wLog* log, wStream* s,
                                                           ReaderState_Return** data, size_t min,
                                                           const ndr_ptr_t type)
 {
-	union
-	{
-		ReaderState_Return** ppc;
-		BYTE** ppv;
-	} u;
-
 	WINPR_ASSERT(data);
-	u.ppc = data;
 
 	size_t len = 0;
 	const LONG status =
-	    smartcard_ndr_read_ex(log, s, u.ppv, min, sizeof(ReaderState_Return), type, &len);
+	    smartcard_ndr_read_ex(log, s, (void*)data, min, sizeof(ReaderState_Return), type, &len);
 	if (status != SCARD_S_SUCCESS)
 		return status;
 
 	if (len / sizeof(ReaderState_Return) < min)
 		return SCARD_E_INVALID_VALUE;
 
+	const ReaderState_Return* states = smartcard_load_pointer((const void*)data);
 	for (size_t x = 0; x < min; x++)
 	{
-		const ReaderState_Return* cur = &(*data)[x];
+		const ReaderState_Return* cur = &states[x];
 		if (!smartcard_reader_state_return_is_valid(x, cur))
 			return SCARD_E_INVALID_ATR;
 	}
@@ -354,20 +363,15 @@ WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_atrmask(wLog* log, wStream* 
                                                             LocateCards_ATRMask** data, size_t min,
                                                             const ndr_ptr_t type)
 {
-	union
-	{
-		LocateCards_ATRMask** ppc;
-		BYTE** ppv;
-	} u;
-	u.ppc = data;
-	const LONG status = smartcard_ndr_read(log, s, u.ppv, min, sizeof(LocateCards_ATRMask), type);
+	const LONG status =
+	    smartcard_ndr_read(log, s, (void*)data, min, sizeof(LocateCards_ATRMask), type);
 	if (status != SCARD_S_SUCCESS)
 		return status;
 
 	/* [MS-RDPESC] 2.2.1.5: cbAtr is range(0..36), the number of valid bytes in the fixed
 	 * rgbAtr/rgbMask arrays. A larger value walks past them when the mask is compared byte
 	 * by byte, so reject it here rather than trusting the wire value. */
-	LocateCards_ATRMask* masks = *data;
+	LocateCards_ATRMask* masks = smartcard_load_pointer((const void*)data);
 	for (size_t x = 0; x < min; x++)
 	{
 		const UINT32 val = winpr_Data_Get_UINT32(&masks[x].cbAtr);
@@ -376,8 +380,8 @@ WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_atrmask(wLog* log, wStream* 
 			WLog_Print(log, WLOG_ERROR,
 			           "LocateCards_ATRMask[%" PRIuz "]::cbAtr %" PRIu32 " exceeds %" PRIuz, x, val,
 			           (size_t)ARRAYSIZE(masks[x].rgbAtr));
-			free(*data);
-			*data = nullptr;
+			free(masks);
+			smartcard_store_pointer((void*)data, nullptr);
 			return STATUS_DATA_ERROR;
 		}
 	}
@@ -388,50 +392,26 @@ WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_fixed_string_a(wLog* log, wS
                                                                    CHAR** data, size_t min,
                                                                    const ndr_ptr_t type)
 {
-	union
-	{
-		CHAR** ppc;
-		BYTE** ppv;
-	} u;
-	u.ppc = data;
-	return smartcard_ndr_read(log, s, u.ppv, min, sizeof(CHAR), type);
+	return smartcard_ndr_read(log, s, (void*)data, min, sizeof(CHAR), type);
 }
 
 WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_fixed_string_w(wLog* log, wStream* s,
                                                                    WCHAR** data, size_t min,
                                                                    const ndr_ptr_t type)
 {
-	union
-	{
-		WCHAR** ppc;
-		BYTE** ppv;
-	} u;
-	u.ppc = data;
-	return smartcard_ndr_read(log, s, u.ppv, min, sizeof(WCHAR), type);
+	return smartcard_ndr_read(log, s, (void*)data, min, sizeof(WCHAR), type);
 }
 
 WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_a(wLog* log, wStream* s, CHAR** data,
                                                       const ndr_ptr_t type)
 {
-	union
-	{
-		CHAR** ppc;
-		BYTE** ppv;
-	} u;
-	u.ppc = data;
-	return smartcard_ndr_read(log, s, u.ppv, 0, sizeof(CHAR), type);
+	return smartcard_ndr_read(log, s, (void*)data, 0, sizeof(CHAR), type);
 }
 
 WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_w(wLog* log, wStream* s, WCHAR** data,
                                                       const ndr_ptr_t type)
 {
-	union
-	{
-		WCHAR** ppc;
-		BYTE** ppv;
-	} u;
-	u.ppc = data;
-	return smartcard_ndr_read(log, s, u.ppv, 0, sizeof(WCHAR), type);
+	return smartcard_ndr_read(log, s, (void*)data, 0, sizeof(WCHAR), type);
 }
 
 WINPR_ATTR_NODISCARD static LONG smartcard_ndr_write_w(wStream* s, const WCHAR* data, UINT32 size,
@@ -460,13 +440,7 @@ WINPR_ATTR_NODISCARD static LONG smartcard_ndr_write_a(wStream* s, const CHAR* d
 
 WINPR_ATTR_NODISCARD static LONG smartcard_ndr_read_u(wLog* log, wStream* s, UUID** data)
 {
-	union
-	{
-		UUID** ppc;
-		BYTE** ppv;
-	} u;
-	u.ppc = data;
-	return smartcard_ndr_read(log, s, u.ppv, 1, sizeof(UUID), NDR_PTR_FIXED);
+	return smartcard_ndr_read(log, s, (void*)data, 1, sizeof(UUID), NDR_PTR_FIXED);
 }
 
 static char* smartcard_convert_string_list(const void* in, size_t bytes, BOOL unicode)
