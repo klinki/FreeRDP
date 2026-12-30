@@ -66,11 +66,11 @@ FREERDP_LOCAL rdpUdp* rdpudp_new(wLog* log, const BYTE* cookieHash, rdpUdpReceiv
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdpudp_connect(rdpUdp* udp, const struct sockaddr* addr, size_t addrlen);
 
-WINPR_ATTR_NODISCARD
 /* Sheltie: count datagrams, retransmissions and loss reports for performance monitoring. Call
  * before rdpudp_connect; the context may be NULL. */
 FREERDP_LOCAL void rdpudp_set_context(rdpUdp* udp, rdpContext* context);
 
+WINPR_ATTR_NODISCARD
 FREERDP_LOCAL SOCKET rdpudp_get_socket(const rdpUdp* udp);
 
 WINPR_ATTR_NODISCARD
@@ -87,13 +87,19 @@ FREERDP_LOCAL size_t rdpudp_get_max_payload(const rdpUdp* udp);
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL UINT32 rdpudp_get_timeout(const rdpUdp* udp);
 
-/** Reads every datagram waiting on the socket and runs the timers.
+/** Reads the datagrams waiting on the socket and runs the timers. After a large number of them the
+ * rest is left to the next call, the socket stays readable meanwhile.
  *  @return FALSE once the connection has failed */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdpudp_check(rdpUdp* udp);
 
-/** Queues one chunk of the stream for reliable delivery. */
+/** Queues one chunk of the stream for reliable delivery. It is taken however many wait already, see
+ * rdpudp_send_blocked(). */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdpudp_send(rdpUdp* udp, const BYTE* data, size_t length);
+
+/** TRUE while so many chunks wait for the congestion window that a sender should hold back. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL rdpudp_send_blocked(const rdpUdp* udp);
 
 #endif /* FREERDP_LIB_CORE_RDPUDP_H */
