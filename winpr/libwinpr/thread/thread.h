@@ -49,7 +49,7 @@ struct winpr_thread
 	WINPR_ALIGN64 BOOL started;
 	WINPR_ALIGN64 WINPR_EVENT_IMPL event;
 	WINPR_ALIGN64 BOOL mainProcess;
-	WINPR_ALIGN64 BOOL detached;
+	WINPR_ALIGN64 LONG owner; /* WINPR_THREAD_OWNER_*, only accessed with Interlocked functions */
 	WINPR_ALIGN64 BOOL joined;
 	WINPR_ALIGN64 BOOL exited;
 	WINPR_ALIGN64 DWORD dwExitCode;

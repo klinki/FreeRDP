@@ -104,6 +104,7 @@
 #include <fcntl.h>
 
 #include <winpr/collections.h>
+#include <winpr/interlocked.h>
 
 #include "thread.h"
 #include "apc.h"
@@ -117,6 +118,13 @@ static WINPR_THREAD mainThread;
 #if defined(WITH_THREAD_LIST)
 static wListDictionary* thread_list = nullptr;
 #endif
+
+/* Who frees a thread object: CloseHandle and the end of the thread may come at the same time and in
+ * any order, and whoever is second has to do it. The first one must not touch the object anymore.
+ */
+#define WINPR_THREAD_OWNER_BOTH 0
+#define WINPR_THREAD_OWNER_HANDLE 1 /* the thread ended, CloseHandle frees the object */
+#define WINPR_THREAD_OWNER_THREAD 2 /* the handle is closed, the thread frees the object */
 
 static BOOL ThreadCloseHandle(HANDLE handle);
 static void cleanup_handle(void* obj);
@@ -499,6 +507,17 @@ fail:
 	return res;
 }
 
+/* The last thing a thread does with its object */
+static void thread_release(WINPR_THREAD* thread)
+{
+	WINPR_ASSERT(thread);
+
+	const LONG owner = InterlockedCompareExchange(&thread->owner, WINPR_THREAD_OWNER_HANDLE,
+	                                              WINPR_THREAD_OWNER_BOTH);
+	if (owner == WINPR_THREAD_OWNER_THREAD)
+		cleanup_handle(thread);
+}
+
 /* Thread launcher function responsible for registering
  * cleanup handlers and calling pthread_exit, if not done
  * in thread function. */
@@ -550,9 +569,7 @@ exit:
 		set_event(thread);
 
 		(void)signal_thread_ready(thread);
-
-		if (thread->detached || !thread->started)
-			cleanup_handle(thread);
+		thread_release(thread);
 	}
 
 	return nullptr;
@@ -793,9 +810,22 @@ BOOL ThreadCloseHandle(HANDLE handle)
 
 		if ((thread->started) && (WaitForSingleObject(thread, 0) != WAIT_OBJECT_0))
 		{
-			WLog_DBG(TAG, "Thread running, setting to detached state!");
-			thread->detached = TRUE;
-			pthread_detach(thread->thread);
+			/* The id stays valid until the thread is detached, the object only until the owner
+			 * changes. */
+			const pthread_t id = thread->thread;
+
+			if (InterlockedCompareExchange(&thread->owner, WINPR_THREAD_OWNER_THREAD,
+			                               WINPR_THREAD_OWNER_BOTH) == WINPR_THREAD_OWNER_BOTH)
+			{
+				WLog_DBG(TAG, "Thread running, setting to detached state!");
+				pthread_detach(id);
+			}
+			else
+			{
+				/* It ended after the check above */
+				(void)ThreadCleanupHandle(thread);
+				cleanup_handle(thread);
+			}
 		}
 		else
 		{
@@ -860,8 +890,7 @@ VOID ExitThread(DWORD dwExitCode)
 		set_event(thread);
 		rc = thread->dwExitCode;
 
-		if (thread->detached || !thread->started)
-			cleanup_handle(thread);
+		thread_release(thread);
 
 		pthread_exit((void*)(size_t)rc);
 	}
