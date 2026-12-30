@@ -1150,6 +1150,7 @@ static BOOL gdi_surface_bits(rdpContext* context, const SURFACE_BITS_COMMAND* cm
 	{
 		case RDP_CODEC_ID_REMOTEFX:
 		case RDP_CODEC_ID_IMAGE_REMOTEFX:
+		{
 			const performanceDecodeToken rfxTiming = performance_decode_begin(context);
 			const BOOL rfxDecoded = rfx_process_message(context->codecs->rfx, cmd->bmp.bitmapData,
 			                         cmd->bmp.bitmapDataLength, cmdRect.left, cmdRect.top,
@@ -1161,10 +1162,11 @@ static BOOL gdi_surface_bits(rdpContext* context, const SURFACE_BITS_COMMAND* cm
 				WLog_ERR(TAG, "Failed to process RemoteFX message");
 				goto out;
 			}
-
-			break;
+		}
+		break;
 
 		case RDP_CODEC_ID_NSCODEC:
+		{
 			format = gdi->dstFormat;
 
 			const performanceDecodeToken nscTiming = performance_decode_begin(context);
@@ -1183,7 +1185,8 @@ static BOOL gdi_surface_bits(rdpContext* context, const SURFACE_BITS_COMMAND* cm
 
 			if (!region16_union_rect(&region, &region, &cmdRect))
 				goto out;
-			break;
+		}
+		break;
 
 		case RDP_CODEC_ID_NONE:
 			format = gdi_get_pixel_format(cmd->bmp.bpp);
