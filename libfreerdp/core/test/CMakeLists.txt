@@ -17,6 +17,7 @@ if(BUILD_TESTING_INTERNAL)
     TestRdstls.c
     TestServerChannels.c
     TestDisconnect.c
+    TestChannelsDisconnect.c
     TestMcs.c
     TestRdpPacketLengths.c
     TestMultitransport.c
