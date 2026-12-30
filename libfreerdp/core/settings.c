@@ -1099,12 +1099,14 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_MonitorIds, nullptr, 0))
 		goto out_fail;
 
+	/* A server has no UDP listener yet: if it offered UDP, clients would try to connect for some
+	 * seconds and delay the connection by that. An application that brings its own can set it. */
 	if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags,
-	                                 TRANSPORT_TYPE_UDP_FECR))
+	                                 server ? 0 : TRANSPORT_TYPE_UDP_FECR))
 		goto out_fail;
-	/* REDIRECTION_VERSION6 needs multitransport advertised. A client uses UDP only when
-	 * SupportMultitransportUdp is set (/multitransport:udp) and otherwise declines the server's
-	 * Initiate Multitransport Requests, as a client built without UDP does. */
+	/* REDIRECTION_VERSION6 needs multitransport advertised. A client uses UDP by default, if it is
+	 * built with it. Without SupportMultitransportUdp (/multitransport:tcp-only) it declines the
+	 * server's Initiate Multitransport Requests, as a client built without UDP does. */
 	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, TRUE))
 		goto out_fail;
 	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, TRUE))

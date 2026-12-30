@@ -118,7 +118,13 @@ extern "C"
 		ALIGN64 FREERDP_AUTODETECT_STATE state; /* 9 */
 		ALIGN64 void* custom;                   /* 10 */
 		ALIGN64 wLog* log;                      /* 11 */
-		UINT64 paddingA[16 - 12];               /* 12 */
+		/* Bandwidth measurement on the reliable UDP tunnel. The server measures every transport on
+		 * its own ([MS-RDPBCGR] 3.2.5.17), also at the same time; the members above are the one on
+		 * the main connection. */
+		ALIGN64 UINT64 tunnelBandwidthMeasureStartTime; /* 12 */
+		ALIGN64 UINT32 tunnelBandwidthMeasureByteCount; /* 13 */
+		ALIGN64 BOOL tunnelBandwidthMeasureStarted;     /* 14 */
+		UINT64 paddingA[16 - 15];                       /* 15 */
 
 		WINPR_ATTR_NODISCARD ALIGN64 pRTTMeasureRequest RTTMeasureRequest;             /* 16 */
 		WINPR_ATTR_NODISCARD ALIGN64 pRTTMeasureResponse RTTMeasureResponse;           /* 17 */

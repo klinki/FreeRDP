@@ -1129,6 +1129,13 @@ static BOOL rdp_recv_server_auto_reconnect_status_pdu(rdpRdp* rdp, wStream* s)
 
 	Stream_Read_UINT32(s, arcStatus); /* arcStatus (4 bytes) */
 	WLog_Print(rdp->log, WLOG_WARN, "AutoReconnectStatus: 0x%08" PRIX32 "", arcStatus);
+
+	/* [MS-RDPBCGR] 3.2.5.6.1: the server refused the cookie, which is worth nothing any more. A
+	 * reconnect before the server sends another one must not present it again. */
+	ARC_SC_PRIVATE_PACKET* cookie =
+	    freerdp_settings_get_pointer_writable(rdp->settings, FreeRDP_ServerAutoReconnectCookie);
+	if (cookie)
+		ZeroMemory(cookie, sizeof(*cookie));
 	return TRUE;
 }
 
@@ -1762,10 +1769,7 @@ static state_run_t rdp_recv_tpkt_pdu(rdpRdp* rdp, wStream* s)
 	if (freerdp_shall_disconnect_context(rdp->context))
 		return STATE_RUN_SUCCESS;
 
-	if (rdp->autodetect->bandwidthMeasureStarted)
-	{
-		rdp->autodetect->bandwidthMeasureByteCount += length;
-	}
+	autodetect_count_received(rdp->autodetect, RDP_TRANSPORT_TCP, length);
 
 	if (rdp->mcs->messageChannelId && (channelId == rdp->mcs->messageChannelId))
 	{
@@ -1902,10 +1906,7 @@ static state_run_t rdp_recv_fastpath_pdu(rdpRdp* rdp, wStream* s)
 		return STATE_RUN_FAILED;
 	}
 
-	if (rdp->autodetect->bandwidthMeasureStarted)
-	{
-		rdp->autodetect->bandwidthMeasureByteCount += length;
-	}
+	autodetect_count_received(rdp->autodetect, RDP_TRANSPORT_TCP, length);
 
 	if (!fastpath_decrypt(fastpath, s, &length))
 		return STATE_RUN_FAILED;

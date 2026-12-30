@@ -19,6 +19,7 @@ if(BUILD_TESTING_INTERNAL)
     TestDisconnect.c
     TestMcs.c
     TestRdpPacketLengths.c
+    TestMultitransport.c
   )
   if(WITH_RDPEUDP)
     list(APPEND TESTS TestRdpUdp.c TestRdpEmt.c)

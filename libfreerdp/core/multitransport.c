@@ -175,12 +175,12 @@ state_run_t multitransport_server_request(rdpMultitransport* multi, UINT16 reqPr
 {
 	WINPR_ASSERT(multi);
 
-	/* TODO: move this static variable to the listener */
-	static UINT32 reqId = 0;
+	/* TODO: move this static variable to the listener. Every peer has a thread of its own. */
+	static LONG reqId = 0;
 
 	if (reqProto == INITIATE_REQUEST_PROTOCOL_UDPFECR)
 	{
-		multi->reliableReqId = reqId++;
+		multi->reliableReqId = (UINT32)InterlockedIncrement(&reqId);
 		if (winpr_RAND(multi->reliableCookie, sizeof(multi->reliableCookie)) < 0)
 			return STATE_RUN_FAILED;
 
@@ -522,8 +522,9 @@ static BOOL multitransport_deliver_data(rdpMultitransport* multi, mt_event* ev)
 
 	/* [MS-RDPBCGR] 3.2.5.17: a bandwidth measurement counts the data after the tunnel header */
 	rdpAutoDetect* autodetect = multi->rdp->autodetect;
-	if (autodetect && autodetect->bandwidthMeasureStarted)
-		autodetect->bandwidthMeasureByteCount += WINPR_ASSERTING_INT_CAST(UINT32, ev->length);
+	if (autodetect)
+		autodetect_count_received(autodetect, RDP_TRANSPORT_UDP_R,
+		                          WINPR_ASSERTING_INT_CAST(UINT32, ev->length));
 
 	if (!multi->callbacks.TunnelDataReceived || !ev->s)
 	{
@@ -665,8 +666,8 @@ BOOL multitransport_check(rdpMultitransport* multi)
 	{
 		const UINT32 direct = rdpemt_take_direct_bytes(multi->reliable);
 		rdpAutoDetect* autodetect = multi->rdp->autodetect;
-		if (autodetect && autodetect->bandwidthMeasureStarted)
-			autodetect->bandwidthMeasureByteCount += direct;
+		if (autodetect)
+			autodetect_count_received(autodetect, RDP_TRANSPORT_UDP_R, direct);
 	}
 #endif
 
@@ -755,14 +756,15 @@ static state_run_t multitransport_server_handle_response(rdpMultitransport* mult
 		WLog_WARN(TAG, "ignoring multi-transport response in state %s, expected %s",
 		          rdp_get_state_string(rdp),
 		          rdp_state_string(CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_RESPONSE));
-		return STATE_RUN_FAILED;
+		return STATE_RUN_SUCCESS;
 	}
 
 	if (reqId != multi->reliableReqId)
 	{
-		WLog_WARN(
-		    TAG, "multi-transport response for request %" PRIu32 ", expected %" PRIu32 ", ignoring",
-		    reqId, multi->reliableReqId);
+		WLog_WARN(TAG,
+		          "multi-transport response for request %" PRIu32 ", expected %" PRIu32
+		          ", continuing",
+		          reqId, multi->reliableReqId);
 	}
 
 	if (!rdp_server_transition_to_state(rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
