@@ -154,6 +154,15 @@ static void testFileList()
 	CHECK(!list.totalBytes);
 	CHECK(!list.smallEnoughForFinder());
 
+	/* A size of -1 means unknown, and impossible totals are not reported. */
+	const FILEDESCRIPTORW impossible[] = { descriptor("a", false, UINT64_MAX),
+		                                   descriptor("b", false, INT64_MAX),
+		                                   descriptor("c", false, 1) };
+	CHECK(SdlClipFileList::fromDescriptors(impossible, ARRAYSIZE(impossible), list));
+	CHECK(!list.files[0].size && list.files[1].size == static_cast<std::uint64_t>(INT64_MAX));
+	CHECK(!list.totalBytes);
+	CHECK(!list.select({ 1, 2 })->totalBytes);
+
 	for (const char* name : { "..\\evil", "a\\..\\b", "a\\\\b", "a/b", "a\x01" "b", "." })
 	{
 		const FILEDESCRIPTORW unsafe[] = { descriptor(name, false, 1) };
@@ -193,13 +202,13 @@ static void testTransfer()
 	CHECK(result.completedBytes == *result.totalBytes);
 	CHECK(result.fileCount == 2u);
 	CHECK(result.fileIndex == 2u);
-	CHECK(readFile(root + "/Photos 2/Trip/a.jpg") == "abc");
-	CHECK(readFile(root + "/b 2.bin") == source.contents[3]);
+	CHECK(readFile(root + "/Photos (2)/Trip/a.jpg") == "abc");
+	CHECK(readFile(root + "/b (2).bin") == source.contents[3]);
 	CHECK(readFile(root + "/b.bin") == "keep");
 	CHECK(!hasTemporaryFiles(root));
 
 	struct stat st = {};
-	CHECK(stat((root + "/b 2.bin").c_str(), &st) == 0);
+	CHECK(stat((root + "/b (2).bin").c_str(), &st) == 0);
 	CHECK(st.st_mtimespec.tv_sec == 1577836800);
 
 	CHECK(!reports.empty());
@@ -251,7 +260,7 @@ static void testCancelAndFailure()
 		CHECK(result.failure == SdlClipFailure::TimedOut);
 		CHECK(transfer.summary() ==
 		      "failed (timedOut) while reading a file, file 2 of 2, 10 of 3145738 bytes");
-		CHECK(exists(root + "/one 2.bin"));
+		CHECK(exists(root + "/one (2).bin"));
 		CHECK(!exists(root + "/two.bin"));
 		CHECK(!hasTemporaryFiles(root));
 	}

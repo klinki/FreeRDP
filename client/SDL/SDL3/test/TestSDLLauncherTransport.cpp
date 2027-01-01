@@ -580,6 +580,54 @@ namespace
 			c.bridge->setClipboardHandler(nullptr);
 		}
 	}
+	void clipboardProgressBacklog()
+	{
+		// A launcher that does not read for a while still learns how every transfer ended.
+		Connection c;
+		c.command("start", ",\"arguments\":[],\"displaySelections\":[],\"clipboardTransfers\":true");
+		eventually([&] { return c.bridge->clipboardTransfersEnabled(); },
+		           "Clipboard transfer option not applied");
+		const std::string longName(200, 'x');
+		constexpr uint64_t updates = 5000; // more than the socket and the queue hold
+		SdlClipProgress progress;
+		progress.fileName = longName;
+		progress.fileIndex = 1;
+		progress.fileCount = 1;
+		for (progress.sequence = 1; progress.sequence < updates; progress.sequence++)
+		{
+			progress.phase = SdlClipPhase::Copying;
+			require(c.bridge->sendClipboardTransfer("r1", progress), "Progress refused");
+			require(c.bridge->sendClipboardUpload("upload-1", progress), "Upload refused");
+		}
+		progress.phase = SdlClipPhase::Finished;
+		require(c.bridge->sendClipboardTransfer("r1", progress), "End refused");
+		require(c.bridge->sendClipboardUpload("upload-1", progress), "End of upload refused");
+		SdlClipFileList list;
+		require(c.bridge->sendClipboardFiles(9, &list, false), "Queue full of progress");
+		c.bridge->ended(0, "backlog fixture complete");
+		std::map<std::string, uint64_t> last;
+		std::map<std::string, std::string> phase;
+		size_t received = 0;
+		for (;;)
+		{
+			const auto event = c.next();
+			if (getString(event.get(), "type") == "ended")
+				break;
+			if (getString(event.get(), "type") == "clipboard_files")
+				continue;
+			const auto id = getString(event.get(), "requestId");
+			const auto transfer =
+			    WINPR_JSON_GetObjectItemCaseSensitive(event.get(), "clipboardTransfer");
+			const auto sequence = static_cast<uint64_t>(getNumber(transfer, "sequence"));
+			require(sequence > last[id], "Progress out of order");
+			last[id] = sequence;
+			phase[id] = getString(transfer, "phase");
+			received++;
+		}
+		require(phase["r1"] == "finished" && phase["upload-1"] == "finished",
+		        "The end of a transfer was lost");
+		require(received < 2 * updates, "The fixture never built a backlog");
+	}
 	void clipboardHolds()
 	{
 		{
@@ -631,6 +679,9 @@ namespace
 		c.command("clipboard_receive", ",\"requestId\":\"r6\",\"clipboardDestination\":\"/tmp\","
 		                               "\"clipboardOffer\":5,\"clipboardSelection\":[0]");
 		requireTransferFailure(c, "r6", "unavailable");
+		c.command("clipboard_receive", ",\"requestId\":\"r8\",\"clipboardDestination\":\"/tmp\","
+		                               "\"clipboardOffer\":5,\"clipboardEntry\":0");
+		requireTransferFailure(c, "r8", "unavailable");
 
 		c.command("clipboard_hold", ",\"requestId\":\"h1\",\"clipboardOffer\":42");
 		c.command("clipboard_receive",
@@ -1018,6 +1069,7 @@ int main()
 		thumbnailBackpressureTeardown();
 		windowGeometryReporting();
 		clipboardTransfers();
+		clipboardProgressBacklog();
 		clipboardHolds();
 	}
 	catch (const std::exception& e)

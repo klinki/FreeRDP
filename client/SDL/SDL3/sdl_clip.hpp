@@ -186,12 +186,15 @@ class sdlClip
 	/* Stores and announces the file list of a published offer, unless superseded. */
 	void publishOffer(const SdlClipFileList* list, bool inFinder, std::uint64_t generation);
 	void withdrawOffer(); /* caller holds _lock */
+	/* The hold ID of remote files on the macOS pasteboard, from any session. Main thread only. */
+	[[nodiscard]] static std::optional<std::string> remoteFilesOnPasteboard();
 	std::unique_ptr<SdlClipReceiver> _receiver;
 	/* guarded by _lock: the file list of the current remote offer, for receive requests */
 	std::optional<SdlClipFileList> _offer_list;
 	std::uint64_t _announced_offer = 0;
 	/* Changes with every remote clipboard change; read by the receive worker. */
 	std::atomic<std::uint64_t> _offer_generation{ 0 };
+	SdlOfferHistory _offer_history;
 	/* Called on the channel thread while the server pastes local files. */
 	static BOOL localFileAllowed(void* userdata, UINT32 clipDataId, UINT32 listIndex, UINT64 offset);
 	void cancelUpload(const std::string& id);

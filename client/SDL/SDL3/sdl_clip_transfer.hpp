@@ -125,7 +125,7 @@ class SdlClipSource
 
 /** Copies one file list into a destination folder.
  *
- * Top-level names that already exist get a Finder-style " 2" suffix; nothing is
+ * Top-level names that already exist get a " (2)" suffix, as in Windows; nothing is
  * overwritten and no symbolic link is followed. Each file is written under a hidden
  * temporary name and renamed into place only once complete. Cancellation or failure
  * removes the incomplete file; files that were already complete are kept. */

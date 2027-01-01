@@ -301,7 +301,7 @@ SdlLauncher::~SdlLauncher()
 	{
 		std::unique_lock lock(_mutex);
 		_condition.wait_for(lock, std::chrono::milliseconds(750),
-		                    [&] { return _outbound.empty() && !_windowGeometryPending && !_writing; });
+		                    [&] { return _outbound.empty() && _latest.empty() && !_windowGeometryPending && !_writing; });
 	}
 	_closing = true;
 	_condition.notify_all();
@@ -354,7 +354,32 @@ bool SdlLauncher::send(Json event)
 		if (size) _outbound.emplace_back(std::string(size.get()) + "\n");
 		_windowGeometryPending.reset();
 	}
+	// Nothing follows the terminal event.
+	if (str(event.get(), "type") == "ended")
+	{
+		for (auto& latest : _latest)
+			_outbound.emplace_back(std::move(latest.second));
+		_latest.clear();
+	}
 	_outbound.emplace_back(std::string(encoded.get()) + "\n");
+	_condition.notify_all();
+	return true;
+}
+bool SdlLauncher::sendLatest(const std::string& key, Json event)
+{
+	std::unique_ptr<char, decltype(&free)> encoded(WINPR_JSON_PrintUnformatted(event.get()), free);
+	if (!encoded)
+		return false;
+	std::lock_guard lock(_mutex);
+	if (_closing)
+		return false;
+	auto frame = std::string(encoded.get()) + "\n";
+	const auto unsent = std::find_if(_latest.begin(), _latest.end(),
+	                                 [&key](const auto& latest) { return latest.first == key; });
+	if (unsent != _latest.end())
+		unsent->second = std::move(frame);
+	else
+		_latest.emplace_back(key, std::move(frame));
 	_condition.notify_all();
 	return true;
 }
@@ -366,11 +391,13 @@ void SdlLauncher::writeLoop()
 		bool telemetry=false;
 		{
 			std::unique_lock lock(_mutex);
-			_condition.wait(lock, [&] { return _closing || !_outbound.empty() || _windowGeometryPending || _performancePending; });
+			_condition.wait(lock, [&] { return _closing || !_outbound.empty() || !_latest.empty() || _windowGeometryPending || _performancePending; });
 			if (_closing)
 				break;
             if(!_outbound.empty()) {
                 frame = std::move(_outbound.front()); _outbound.pop_front();
+            } else if (!_latest.empty()) {
+                frame = std::move(_latest.front().second); _latest.pop_front();
             } else if (_windowGeometryPending) {
                 auto event = std::move(_windowGeometryPending);
                 std::unique_ptr<char, decltype(&free)> encoded(WINPR_JSON_PrintUnformatted(event.get()), free);
@@ -392,7 +419,7 @@ void SdlLauncher::writeLoop()
 		{
             if(telemetry && offset==0) {
                 std::lock_guard lock(_mutex);
-                if(!_outbound.empty()) break;
+                if(!_outbound.empty() || !_latest.empty()) break;
             }
 			pollfd fd{ _fd, POLLOUT, 0 };
 			const int ready = poll(&fd, 1, 100);
@@ -563,7 +590,7 @@ bool SdlLauncher::receive(Json event)
 			else
 				valid = valid && clipboardSelection(selection, entries);
 		}
-		else if (selection)
+		else if (selection || item(event.get(), "clipboardEntry"))
 			valid = false; /* never the whole offer instead */
 		if (!available || !destination || !valid)
 		{
@@ -735,7 +762,8 @@ bool SdlLauncher::sendClipboardProgress(const char* type, const std::string& req
 	}
 	if (progress.phase == SdlClipPhase::Failed)
 		text(transfer, "failure", sdlClipFailureName(progress.failure));
-	return send(std::move(event));
+	// Progress may be skipped while the launcher is busy, the end of a transfer may not.
+	return sendLatest(std::string(type) + "/" + requestId, std::move(event));
 }
 bool SdlLauncher::sendClipboardListing(const std::string& holdId, const SdlClipFileList& list)
 {

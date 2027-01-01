@@ -21,8 +21,18 @@
 namespace
 {
 	constexpr std::size_t maxComponent = 255;      /* macOS NAME_MAX, in bytes */
-	constexpr unsigned maxNameAttempts = 1000;     /* "name 2" … "name 1000" */
+	constexpr unsigned maxNameAttempts = 1000;     /* "name (2)" … "name (1000)" */
 	constexpr std::uint64_t unixEpochInFileTime = 116444736000000000ull;
+	/* No file is larger. A program that does not know a size may send -1. */
+	constexpr std::uint64_t maxFileSize = INT64_MAX;
+
+	bool addSize(std::uint64_t& total, std::uint64_t size)
+	{
+		if ((size > maxFileSize) || (total > maxFileSize - size))
+			return false;
+		total += size;
+		return true;
+	}
 
 	/* Maps a server path (dir\file) to a local relative path (dir/file). */
 	bool localPath(const std::string& remote, std::string& local)
@@ -64,12 +74,12 @@ namespace
 		return components;
 	}
 
-	/* Finder style: "Report.pdf", "Report 2.pdf", "Report 3.pdf". */
+	/* As Windows names them: "Report.pdf", "Report (2).pdf", "Report (3).pdf". */
 	std::string candidateName(const std::string& name, unsigned attempt, bool directory)
 	{
 		if (attempt <= 1)
 			return name;
-		const auto suffix = " " + std::to_string(attempt);
+		const auto suffix = " (" + std::to_string(attempt) + ")";
 		const auto dot = directory ? std::string::npos : name.rfind('.');
 		if (dot == std::string::npos || dot == 0)
 			return name + suffix;
@@ -197,8 +207,12 @@ bool SdlClipFileList::fromDescriptors(const FILEDESCRIPTORW* descriptors, std::s
 		file.directory = (descriptor.dwFlags & FD_ATTRIBUTES) &&
 		                 (descriptor.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
 		if (!file.directory && (descriptor.dwFlags & FD_FILESIZE))
-			file.size =
+		{
+			const auto size =
 			    (static_cast<std::uint64_t>(descriptor.nFileSizeHigh) << 32) | descriptor.nFileSizeLow;
+			if (size <= maxFileSize)
+				file.size = size;
+		}
 		if (descriptor.dwFlags & FD_WRITESTIME)
 		{
 			const auto time =
@@ -213,9 +227,7 @@ bool SdlClipFileList::fromDescriptors(const FILEDESCRIPTORW* descriptors, std::s
 		if (!file.directory)
 		{
 			list.fileCount++;
-			if (file.size && (total <= UINT64_MAX - *file.size))
-				total += *file.size;
-			else
+			if (!file.size || !addSize(total, *file.size))
 				sizesKnown = false;
 		}
 		list.files.push_back(std::move(file));
@@ -292,9 +304,7 @@ SdlClipFileList::select(const std::vector<std::uint64_t>& indexes) const
 		if (!file.directory)
 		{
 			list.fileCount++;
-			if (total && file.size && (*total <= UINT64_MAX - *file.size))
-				*total += *file.size;
-			else
+			if (total && (!file.size || !addSize(*total, *file.size)))
 				total.reset();
 		}
 		list.files.push_back(file);
@@ -442,9 +452,8 @@ SdlClipTransfer::Outcome SdlClipTransfer::prepare()
 				return sourceFailure(status, "asking for a file size");
 			file.size = size;
 		}
-		if (total > UINT64_MAX - *file.size)
+		if (!addSize(total, *file.size))
 			return { SdlClipPhase::Failed, SdlClipFailure::Unavailable, "adding up file sizes" };
-		total += *file.size;
 	}
 	_progress.totalBytes = total;
 	_progress.fileCount = _list.fileCount;

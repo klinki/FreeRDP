@@ -7,8 +7,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <freerdp/freerdp.h>
 #include <winpr/json.h>
@@ -107,8 +109,9 @@ class SdlLauncher
 	static constexpr size_t clipboardListingPage = 256;
 	bool sendClipboardListing(const std::string& holdId, const SdlClipFileList& list);
 	bool sendClipboardListingFailure(const std::string& holdId, SdlClipFailure failure);
-	// Whether the launcher put the remote files on the macOS pasteboard. SDL main thread only.
-	static bool pasteboardHoldsRemoteFiles();
+	// The hold ID of the remote files the launcher put on the macOS pasteboard, for any session.
+	// Empty when it holds something else. SDL main thread only.
+	static std::optional<std::string> pasteboardRemoteFiles();
 	// Composing RDP thread only, after the completed BGRA frame's writes finish.
 	bool captureThumbnail(const BYTE* bgra, UINT32 width, UINT32 height, UINT32 stride);
 	static bool isAuthenticationError(UINT32 error);
@@ -119,6 +122,8 @@ class SdlLauncher
 	                           const SdlClipProgress& progress);
 	Json request(Json event, const char* responseType);
 	bool send(Json event);
+	// Keeps only the newest unsent event per key. Never refused because the queue is full.
+	bool sendLatest(const std::string& key, Json event);
 	void readLoop();
 	void writeLoop();
 	void thumbnailLoop();
@@ -135,6 +140,7 @@ class SdlLauncher
 	std::mutex _mutex;
 	std::condition_variable _condition;
 	std::deque<std::string> _outbound;
+	std::deque<std::pair<std::string, std::string>> _latest; // by key, sent after _outbound
 	Json _performancePending{nullptr,WINPR_JSON_Delete};
 	Json _windowGeometryPending{nullptr, WINPR_JSON_Delete};
 	std::atomic<bool> _rememberWindowSize{false};

@@ -275,16 +275,34 @@ namespace
 		reportTransfer(requestId, progress);
 	}
 
+	/* Keeps the files of one offer readable, when the server supports that. */
+	struct RemoteLock
+	{
+		explicit RemoteLock(CliprdrFileContext* file)
+		{
+			UINT32 clipDataId = 0;
+			if (cliprdr_file_context_lock_remote_data(file, &clipDataId))
+				id = clipDataId;
+			since = SdlOfferHistory::Clock::now();
+		}
+
+		std::optional<UINT32> id;
+		SdlOfferHistory::Clock::time_point since;
+		/* A file was read before the server clipboard changed: the lock has the right files. */
+		std::atomic<bool> proven{ false };
+	};
+
 	/* FILECONTENTS requests for the receive worker. */
 	class CliprdrClipSource : public SdlClipSource
 	{
 	  public:
 		CliprdrClipSource(wLog* log, CliprdrFileContext* file, HANDLE wake,
 		                  const std::atomic<bool>& cancelled, const std::atomic<bool>& disconnected,
-		                  const std::atomic<std::uint64_t>& generation, std::uint64_t offer,
-		                  std::optional<UINT32> lock)
+		                  const std::atomic<std::uint64_t>& generation,
+		                  const SdlOfferHistory& history, std::uint64_t offer, RemoteLock& lock)
 		    : _log(log), _file(file), _wake(wake), _cancelled(cancelled),
-		      _disconnected(disconnected), _generation(generation), _offer(offer), _lock(lock)
+		      _disconnected(disconnected), _generation(generation), _history(history),
+		      _offer(offer), _lock(lock)
 		{
 		}
 
@@ -311,8 +329,11 @@ namespace
 	  private:
 		[[nodiscard]] bool changed() const
 		{
-			/* Locked file data survives a clipboard change on the server. */
-			return !_lock && (_generation != _offer);
+			if (_generation == _offer)
+				return false;
+			/* Locked file data survives a clipboard change on the server, unless the change
+			 * came before the lock. */
+			return !_lock.id || (!_lock.proven && _history.lockUncertain(_offer, _lock.since));
 		}
 
 		/* Windows can refuse the first reads under a new lock while it still serves a read
@@ -343,7 +364,7 @@ namespace
 
 			BYTE* bytes = nullptr;
 			UINT32 size = 0;
-			const UINT32* clipDataId = _lock ? &*_lock : nullptr;
+			const UINT32* clipDataId = _lock.id ? &*_lock.id : nullptr;
 			const auto rc =
 			    cliprdr_file_context_request_contents(_file, listIndex, flags, offset, length,
 			                                          clipDataId, _wake, receiveTimeoutMs, &bytes,
@@ -354,6 +375,12 @@ namespace
 			switch (rc)
 			{
 				case CHANNEL_RC_OK:
+					/* The server sends its replies in order, so a clipboard change before
+					 * this one is known by now. */
+					if (changed())
+						return Status::Changed;
+					if (_generation == _offer)
+						_lock.proven = true;
 					data.assign(bytes, bytes + size);
 					return Status::Ok;
 				case ERROR_CANCELLED:
@@ -379,8 +406,9 @@ namespace
 		const std::atomic<bool>& _cancelled;
 		const std::atomic<bool>& _disconnected;
 		const std::atomic<std::uint64_t>& _generation;
+		const SdlOfferHistory& _history;
 		std::uint64_t _offer;
-		std::optional<UINT32> _lock;
+		RemoteLock& _lock;
 	};
 } // namespace
 
@@ -476,11 +504,22 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 			return;
 		}
 		_holds.emplace(holdId, hold);
+		_ownHolds.push_back(holdId);
+		if (_ownHolds.size() > ownHoldLimit)
+			_ownHolds.pop_front();
 		if (!bridge->sendClipboardListing(holdId, hold->list))
 		{
 			WLog_Print(_clip._log, WLOG_WARN, "clipboard listing could not be sent");
 			_holds.erase(holdId);
 		}
+	}
+
+	/* Whether the files of a hold come from this session. Stays true after the release: the
+	 * pasteboard may name the hold for a moment longer. */
+	[[nodiscard]] bool isOwnHold(const std::string& holdId)
+	{
+		std::lock_guard lock(_mutex);
+		return std::find(_ownHolds.begin(), _ownHolds.end(), holdId) != _ownHolds.end();
 	}
 
 	/* A running receive of the hold finishes first: it shares the hold. */
@@ -520,6 +559,7 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 			for (auto& entry : _holds)
 				entry.second->abandon();
 			_holds.clear();
+			_ownHolds.clear();
 			thread = std::move(_thread);
 		}
 		if (thread.joinable())
@@ -531,16 +571,13 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 	struct Hold
 	{
 		Hold(CliprdrFileContext* context, std::uint64_t generation, SdlClipFileList files)
-		    : file(context), offer(generation), list(std::move(files))
+		    : file(context), offer(generation), list(std::move(files)), lock(context)
 		{
-			UINT32 clipDataId = 0;
-			if (cliprdr_file_context_lock_remote_data(file, &clipDataId))
-				lock = clipDataId;
 		}
 		~Hold()
 		{
-			if (lock && !_abandoned)
-				cliprdr_file_context_unlock_remote_data(file, *lock);
+			if (lock.id && !_abandoned)
+				cliprdr_file_context_unlock_remote_data(file, *lock.id);
 		}
 		Hold(const Hold&) = delete;
 		Hold& operator=(const Hold&) = delete;
@@ -553,7 +590,7 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		CliprdrFileContext* file;
 		std::uint64_t offer;
 		SdlClipFileList list;
-		std::optional<UINT32> lock;
+		RemoteLock lock;
 
 	  private:
 		std::atomic<bool> _abandoned{ false };
@@ -656,10 +693,10 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 	void run(CliprdrFileContext* file, std::uint64_t offer, const std::string& destination,
 	         SdlClipFileList list, const std::string& requestId, std::shared_ptr<Hold> hold)
 	{
-		std::optional<UINT32> lock = hold ? hold->lock : std::nullopt;
-		UINT32 clipDataId = 0;
-		if (!hold && cliprdr_file_context_lock_remote_data(file, &clipDataId))
-			lock = clipDataId;
+		std::optional<RemoteLock> own;
+		if (!hold)
+			own.emplace(file);
+		RemoteLock& lock = hold ? hold->lock : *own;
 
 		/* As for a hold: a new lock must have caught the requested offer. */
 		if (!hold && (_clip._offer_generation != offer))
@@ -671,9 +708,9 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		else
 		{
 			WLog_Print(_clip._log, WLOG_DEBUG, "clipboard receive started: %" PRIuz " files, %s",
-			           list.fileCount, lock ? "locked" : "not locked");
+			           list.fileCount, lock.id ? "locked" : "not locked");
 			CliprdrClipSource source(_clip._log, file, _wake, _cancelled, _disconnected,
-			                         _clip._offer_generation, offer, lock);
+			                         _clip._offer_generation, _clip._offer_history, offer, lock);
 			const int folder = SdlClipTransfer::openDestination(destination);
 			const int folderError = (folder < 0) ? errno : 0;
 			SdlClipTransfer transfer(
@@ -691,8 +728,8 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 			           "clipboard receive %s", transfer.summary().c_str());
 		}
 
-		if (!hold && lock && !_disconnected)
-			cliprdr_file_context_unlock_remote_data(file, *lock);
+		if (own && own->id && !_disconnected)
+			cliprdr_file_context_unlock_remote_data(file, *own->id);
 
 		std::lock_guard guard(_mutex);
 		if (_disconnected && hold)
@@ -707,11 +744,18 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 	std::thread _thread;
 	std::string _requestId;
 	std::map<std::string, std::shared_ptr<Hold>> _holds;
+	static constexpr size_t ownHoldLimit = 64;
+	std::deque<std::string> _ownHolds; /* also released ones, oldest first */
 	bool _running = false;
 	std::atomic<bool> _ended{ false }; /* the running worker sent its terminal event */
 	std::atomic<bool> _cancelled{ false };
 	std::atomic<bool> _disconnected{ false };
 };
+
+std::optional<std::string> sdlClip::remoteFilesOnPasteboard()
+{
+	return SdlLauncher::active() ? SdlLauncher::pasteboardRemoteFiles() : std::nullopt;
+}
 
 void sdlClip::withdrawOffer()
 {
@@ -969,6 +1013,9 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 			ClipboardLockGuard systemlock(_system);
 			std::scoped_lock lock(_lock);
 			const auto now = SdlFileOffer::Clock::now();
+			if (_file_offer.expire(now))
+				WLog_Print(_log, WLOG_WARN,
+				           "server did not send the file list, the copied files are not available");
 			const bool lateReply = _file_offer.lateReplyOutstanding(now);
 			if (_file_offer.waiting())
 				retryAfter = lateReply ? _file_offer.lateReplyRemaining(now)
@@ -976,7 +1023,7 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 			if (_file_offer.waiting() && !lateReply && _request_queue.empty() &&
 			    (retryAfter == SdlFileOffer::Clock::duration::zero()))
 			{
-				const auto formatId = _file_offer.start();
+				const auto formatId = _file_offer.start(now);
 				if (formatId)
 				{
 					const CLIPRDR_FORMAT_DATA_REQUEST request = { { CB_TYPE_NONE, 0, 0 },
@@ -984,6 +1031,8 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 					if (!_ctx || !_ctx->ClientFormatDataRequest ||
 					    _ctx->ClientFormatDataRequest(_ctx, &request) != CHANNEL_RC_OK)
 						_file_offer.finish(nullptr, 0);
+					else
+						retryAfter = _file_offer.replyRemaining(now);
 				}
 			}
 			deferNativeOffer = _file_offer.waiting();
@@ -1002,7 +1051,7 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		{
 			// Old lazy file items must not start reading the new remote clipboard.
 			cliprdr_file_context_invalidate_native_offer();
-			// A reply that never arrives stops blocking the slot after a limit, and a refused
+			// An unanswered request and a late reply stop blocking the slot after a limit, and a refused
 			// request waits before the next one. Nothing else would wake this offer then, so
 			// check again once that time has passed.
 			if (retryAfter > SdlFileOffer::Clock::duration::zero())
@@ -1017,6 +1066,12 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		}
 		if (mimes.empty())
 			return true;
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+		/* An empty server clipboard, perhaps the echo of the empty format list below, must not
+		 * replace remote files. The launcher withdraws those of this session itself. */
+		if ((mimes.size() == 1) && (mimes.front() == _mime_uuid) && remoteFilesOnPasteboard())
+			return true;
+#endif
 
 		std::vector<const char*> cmimes;
 		cmimes.reserve(mimes.size());
@@ -1085,11 +1140,11 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
 	/* The launcher offers remote files to macOS applications itself. Announcing them would
-	 * replace the clipboard they come from. A new channel still needs a format list. */
-	if (auto bridge = SdlLauncher::active();
-	    bridge && bridge->clipboardTransfersEnabled() && SdlLauncher::pasteboardHoldsRemoteFiles())
+	 * replace the clipboard they come from. Any other session, and a new channel, gets an
+	 * empty format list: its server must not keep offering what the Mac had before. */
+	if (const auto hold = remoteFilesOnPasteboard())
 	{
-		if (!ev.owner)
+		if (!ev.owner && _receiver->isOwnHold(*hold))
 		{
 			_last_timestamp = ev.timestamp;
 			return true;
@@ -1537,6 +1592,10 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 		clipboard->_offer_generation = clipboard->_file_offer.generation();
 #endif
 	}
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+	if (clipboard->_transfers)
+		clipboard->_offer_history.changed(clipboard->_offer_generation, SdlFileOffer::Clock::now());
+#endif
 	clipboard->_current_mimetypes.emplace_back(clipboard->_mime_uuid.c_str());
 
 	auto& mime = clipboard->_current_mimetypes;
@@ -1582,6 +1641,16 @@ UINT sdlClip::ReceiveFormatListResponse(WINPR_ATTR_UNUSED CliprdrClientContext* 
 std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 {
 	len = 0;
+
+#if defined(WITH_SDL_LAUNCHER_BRIDGE)
+	/* Reading remote files here would download them on this thread, for a server that was not
+	 * offered them. */
+	if (remoteFilesOnPasteboard())
+	{
+		WLog_Print(_log, WLOG_DEBUG, "local clipboard holds remote files, not answering request");
+		return {};
+	}
+#endif
 
 	const auto offered = localMimeTypes();
 
@@ -1700,6 +1769,8 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 		if (!sdldata || (size > UINT32_MAX))
 			continue;
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
+		if ((formatId == fileFormatId) && remoteFilesOnPasteboard())
+			return {}; /* they arrived just now */
 		if (_transfers && (formatId == fileFormatId))
 			size = sdlTrimFolderUris(static_cast<char*>(sdldata.get()), size);
 #endif
@@ -2014,6 +2085,8 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 
 		/* Native builds publish files through the file context only. While an untagged
 		 * reply is outstanding, a new request would receive that reply instead. */
+		if (clip->_transfers)
+			std::ignore = clip->_file_offer.expire(SdlFileOffer::Clock::now());
 		if (clip->_transfers &&
 		    (clip->_file_offer.waiting() || clip->_file_offer.pending() ||
 		     clip->_file_offer.lateReplyOutstanding(SdlFileOffer::Clock::now()) ||
