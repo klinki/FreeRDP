@@ -272,8 +272,10 @@ synchronously and puts every file offer on the pasteboard.
 
 The macOS SDL client requests remote file descriptors without waiting on the
 SDL event thread. Only after the channel response arrives does it publish
-native file URLs. A failed descriptor response is not retried through the
-URI-list aliases. Clipboard format-data replies are untagged: a superseded
+native file URLs. Windows refuses the request while another program has its
+clipboard open, so a refused one is repeated up to four times within four seconds,
+unless the remote clipboard changes. A failed descriptor response is not retried
+through the URI-list aliases. Clipboard format-data replies are untagged: a superseded
 request keeps the wire slot until its reply is drained, and new offers never
 reuse its data. A reply that has not arrived 30 seconds after its request timed
 out no longer holds the slot, so a peer that never replies cannot disable the

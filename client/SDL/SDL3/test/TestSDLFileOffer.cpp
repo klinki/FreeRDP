@@ -84,5 +84,45 @@ int main()
 	offer.disconnect();
 	check(!offer.lateReplyOutstanding(t0));
 	check(offer.generation() != generation);
+
+	// A refused request is repeated after a growing delay, then given up.
+	offer.replace(107);
+	auto now = t0;
+	for (unsigned retry = 0; retry < SdlFileOffer::refusalRetries; retry++)
+	{
+		check(offer.start() == 107);
+		check(offer.refuse(now));
+		check(offer.waiting() && !offer.pending());
+		const auto delay = SdlFileOffer::refusalDelay * (1u << retry);
+		check(offer.retryRemaining(now) == delay);
+		now += delay;
+		check(offer.retryRemaining(now) == Clock::duration::zero());
+	}
+	check(offer.start() == 107);
+	check(!offer.refuse(now));
+	check(!offer.waiting() && offer.data().empty());
+
+	// A repeated request can succeed.
+	offer.replace(108);
+	check(offer.start() == 108);
+	check(offer.refuse(now));
+	check(offer.start() == 108);
+	offer.finish(second, sizeof(second));
+	check(!offer.waiting() && (offer.data().size() == sizeof(second)));
+
+	// A newer offer does not inherit the delay, nor the refusal of the older request.
+	offer.replace(109);
+	check(offer.start() == 109);
+	check(offer.refuse(now));
+	offer.replace(110);
+	check(offer.retryRemaining(now) == Clock::duration::zero());
+	check(offer.start() == 110);
+	offer.replace(111);
+	check(offer.superseded());
+	check(offer.refuse(now));
+	check(offer.retryRemaining(now) == Clock::duration::zero());
+	check(offer.start() == 111);
+	offer.replace();
+	check(!offer.refuse(now));
 	return EXIT_SUCCESS;
 }

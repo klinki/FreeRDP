@@ -873,9 +873,11 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 			std::scoped_lock lock(_lock);
 			const auto now = SdlFileOffer::Clock::now();
 			const bool lateReply = _file_offer.lateReplyOutstanding(now);
-			if (_file_offer.waiting() && lateReply)
-				retryAfter = _file_offer.lateReplyRemaining(now);
-			if (_file_offer.waiting() && !lateReply && _request_queue.empty())
+			if (_file_offer.waiting())
+				retryAfter = lateReply ? _file_offer.lateReplyRemaining(now)
+				                       : _file_offer.retryRemaining(now);
+			if (_file_offer.waiting() && !lateReply && _request_queue.empty() &&
+			    (retryAfter == SdlFileOffer::Clock::duration::zero()))
 			{
 				const auto formatId = _file_offer.start();
 				if (formatId)
@@ -903,8 +905,9 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		{
 			// Old lazy file items must not start reading the new remote clipboard.
 			cliprdr_file_context_invalidate_native_offer();
-			// A reply that never arrives stops blocking the slot after a limit. Nothing
-			// else would wake this offer then, so check again once the limit has passed.
+			// A reply that never arrives stops blocking the slot after a limit, and a refused
+			// request waits before the next one. Nothing else would wake this offer then, so
+			// check again once that time has passed.
 			if (retryAfter > SdlFileOffer::Clock::duration::zero())
 			{
 				const auto ms =
@@ -1774,7 +1777,16 @@ UINT sdlClip::ReceiveFormatDataResponse(CliprdrClientContext* context,
 		const bool success = (formatDataResponse->common.msgFlags & CB_RESPONSE_OK) &&
 		                     !(formatDataResponse->common.msgFlags & CB_RESPONSE_FAIL);
 		if (clipboard->_file_offer.pending())
-			clipboard->_file_offer.finish(success ? data : nullptr, size);
+		{
+			const bool superseded = clipboard->_file_offer.superseded();
+			if (success)
+				clipboard->_file_offer.finish(data, size);
+			else if (clipboard->_file_offer.refuse(SdlFileOffer::Clock::now()))
+				WLog_Print(clipboard->_log, WLOG_INFO, "server refused the file list, asking again");
+			else if (!superseded)
+				WLog_Print(clipboard->_log, WLOG_WARN,
+				           "server refused the file list, the copied files are not available");
+		}
 		else
 			clipboard->_file_offer.lateReplyArrived();
 

@@ -19,11 +19,18 @@ class SdlFileOffer
 	 * arrives later is then dropped or, at worst, fails to parse as a file list. */
 	static constexpr std::chrono::seconds lateReplyLimit{ 30 };
 
+	/* Windows refuses the request while another program has its clipboard open, which is
+	 * common right after a copy. Each retry waits twice as long as the one before. */
+	static constexpr unsigned refusalRetries = 4;
+	static constexpr std::chrono::milliseconds refusalDelay{ 250 };
+
 	void replace(std::uint32_t format = 0)
 	{
 		++_generation;
 		_format = format;
 		_ready = false;
+		_refusals = 0;
+		_retryAt.reset();
 		_data.clear();
 	}
 
@@ -37,6 +44,11 @@ class SdlFileOffer
 	[[nodiscard]] bool pending() const
 	{
 		return _pending.has_value();
+	}
+	/* The running request belongs to an older offer. */
+	[[nodiscard]] bool superseded() const
+	{
+		return _pending && (*_pending != _generation);
 	}
 	[[nodiscard]] bool waiting() const
 	{
@@ -58,6 +70,26 @@ class SdlFileOffer
 			return 0;
 		_pending = _generation;
 		return _format;
+	}
+
+	/* The server refused the request. Returns whether the offer may ask again; otherwise it
+	 * ends without data. A refused request of an older offer only frees the slot. */
+	[[nodiscard]] bool refuse(Clock::time_point now)
+	{
+		if (!_pending || superseded() || (_refusals >= refusalRetries))
+		{
+			finish(nullptr, 0);
+			return waiting();
+		}
+		_pending.reset();
+		_retryAt = now + refusalDelay * (1u << _refusals++);
+		return true;
+	}
+
+	/* Time until a refused offer may ask again. */
+	[[nodiscard]] Clock::duration retryRemaining(Clock::time_point now) const
+	{
+		return (_retryAt && (*_retryAt > now)) ? *_retryAt - now : Clock::duration::zero();
 	}
 
 	void finish(const std::uint8_t* data, std::size_t size)
@@ -111,6 +143,8 @@ class SdlFileOffer
 	std::uint64_t _generation = 0;
 	std::uint32_t _format = 0;
 	bool _ready = false;
+	unsigned _refusals = 0;
+	std::optional<Clock::time_point> _retryAt;
 	std::optional<std::uint64_t> _pending;
 	std::optional<Clock::time_point> _lateSince;
 	std::vector<std::uint8_t> _data;
