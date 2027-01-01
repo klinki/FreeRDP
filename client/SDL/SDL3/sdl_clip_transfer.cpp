@@ -8,8 +8,10 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits.h>
+#include <sstream>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <system_error>
 #include <unistd.h>
 
 #include <winpr/string.h>
@@ -278,8 +280,10 @@ bool SdlClipFileList::smallEnoughForFinder() const
 }
 
 SdlClipTransfer::SdlClipTransfer(SdlClipFileList list, int destination, SdlClipSource& source,
-                                 Report report, const std::atomic<bool>& cancelled)
-    : _list(std::move(list)), _destination(destination), _source(source),
+                                 Report report, const std::atomic<bool>& cancelled,
+                                 int destinationError)
+    : _list(std::move(list)), _destination(destination), _destinationError(destinationError),
+      _source(source),
       _report(std::move(report)), _cancelled(cancelled)
 {
 }
@@ -294,7 +298,10 @@ int SdlClipTransfer::openDestination(const std::string& path)
 {
 	if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX ||
 	    path.find('\0') != std::string::npos)
+	{
+		errno = EINVAL;
 		return -1;
+	}
 	Descriptor directory(open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
 	if (directory.get() < 0)
 		return -1;
@@ -303,7 +310,10 @@ int SdlClipTransfer::openDestination(const std::string& path)
 		if (component.empty())
 			continue; /* "/" itself, or a trailing slash */
 		if (component == "." || component == "..")
+		{
+			errno = EINVAL;
 			return -1;
+		}
 		const int next = openDirectoryAt(directory.get(), component);
 		if (next < 0)
 			return -1;
@@ -325,6 +335,7 @@ void SdlClipTransfer::report(bool force)
 
 SdlClipProgress SdlClipTransfer::finish(Outcome outcome)
 {
+	_ended = outcome;
 	_progress.phase =
 	    (outcome.phase == SdlClipPhase::Copying) ? SdlClipPhase::Finished : outcome.phase;
 	_progress.failure =
@@ -335,22 +346,49 @@ SdlClipProgress SdlClipTransfer::finish(Outcome outcome)
 	return _progress;
 }
 
-SdlClipTransfer::Outcome SdlClipTransfer::sourceFailure(SdlClipSource::Status status) const
+std::string SdlClipTransfer::summary() const
+{
+	std::ostringstream text;
+	text << sdlClipPhaseName(_progress.phase);
+	if (_progress.phase == SdlClipPhase::Failed)
+	{
+		text << " (" << sdlClipFailureName(_progress.failure) << ")";
+		if (_ended.step)
+			text << " while " << _ended.step;
+		if (_ended.error != 0)
+			text << ": " << std::generic_category().message(_ended.error);
+	}
+	if (_progress.fileIndex)
+		text << ", file " << *_progress.fileIndex << " of " << _progress.fileCount.value_or(0);
+	text << ", " << _progress.completedBytes;
+	if (_progress.totalBytes)
+		text << " of " << *_progress.totalBytes;
+	text << " bytes";
+	return text.str();
+}
+
+SdlClipTransfer::Outcome SdlClipTransfer::destinationFailure(const char* step)
+{
+	return { SdlClipPhase::Failed, SdlClipFailure::Destination, step, errno };
+}
+
+SdlClipTransfer::Outcome SdlClipTransfer::sourceFailure(SdlClipSource::Status status,
+                                                        const char* step)
 {
 	switch (status)
 	{
 		case SdlClipSource::Status::Cancelled:
 			return { SdlClipPhase::Cancelled, SdlClipFailure::None };
 		case SdlClipSource::Status::TimedOut:
-			return { SdlClipPhase::Failed, SdlClipFailure::TimedOut };
+			return { SdlClipPhase::Failed, SdlClipFailure::TimedOut, step };
 		case SdlClipSource::Status::Disconnected:
-			return { SdlClipPhase::Failed, SdlClipFailure::Disconnected };
+			return { SdlClipPhase::Failed, SdlClipFailure::Disconnected, step };
 		case SdlClipSource::Status::Changed:
-			return { SdlClipPhase::Failed, SdlClipFailure::SourceChanged };
+			return { SdlClipPhase::Failed, SdlClipFailure::SourceChanged, step };
 		case SdlClipSource::Status::Ok:
 		case SdlClipSource::Status::Failed:
 		default:
-			return { SdlClipPhase::Failed, SdlClipFailure::Unavailable };
+			return { SdlClipPhase::Failed, SdlClipFailure::Unavailable, step };
 	}
 }
 
@@ -371,11 +409,11 @@ SdlClipTransfer::Outcome SdlClipTransfer::prepare()
 			std::uint64_t size = 0;
 			const auto status = _source.size(file.listIndex, size);
 			if (status != SdlClipSource::Status::Ok)
-				return sourceFailure(status);
+				return sourceFailure(status, "asking for a file size");
 			file.size = size;
 		}
 		if (total > UINT64_MAX - *file.size)
-			return { SdlClipPhase::Failed, SdlClipFailure::Unavailable };
+			return { SdlClipPhase::Failed, SdlClipFailure::Unavailable, "adding up file sizes" };
 		total += *file.size;
 	}
 	_progress.totalBytes = total;
@@ -434,7 +472,7 @@ SdlClipTransfer::Outcome SdlClipTransfer::download(int parent, const std::string
 	Descriptor output(openat(parent, temporary,
 	                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666));
 	if (output.get() < 0)
-		return { SdlClipPhase::Failed, SdlClipFailure::Destination };
+		return destinationFailure("creating a file");
 
 	auto discard = [&](Outcome outcome) {
 		output.reset();
@@ -452,12 +490,13 @@ SdlClipTransfer::Outcome SdlClipTransfer::download(int parent, const std::string
 		data.clear();
 		const auto status = _source.read(file.listIndex, offset, length, data);
 		if (status != SdlClipSource::Status::Ok)
-			return discard(sourceFailure(status));
+			return discard(sourceFailure(status, "reading a file"));
 		if (data.empty())
-			return discard({ SdlClipPhase::Failed, SdlClipFailure::Unavailable });
+			return discard({ SdlClipPhase::Failed, SdlClipFailure::Unavailable,
+			                 "reading a file, which ended early" });
 		const auto received = std::min<std::size_t>(data.size(), length);
 		if (!writeAll(output.get(), data.data(), received))
-			return discard({ SdlClipPhase::Failed, SdlClipFailure::Destination });
+			return discard(destinationFailure("writing a file"));
 		offset += received;
 		_progress.completedBytes += received;
 		report(false);
@@ -470,7 +509,7 @@ SdlClipTransfer::Outcome SdlClipTransfer::download(int parent, const std::string
 		(void)futimens(output.get(), times);
 	}
 	if (close(output.release()) != 0)
-		return discard({ SdlClipPhase::Failed, SdlClipFailure::Destination });
+		return discard(destinationFailure("closing a file"));
 
 	for (unsigned attempt = 1; attempt <= (unique ? maxNameAttempts : 1); attempt++)
 	{
@@ -480,7 +519,7 @@ SdlClipTransfer::Outcome SdlClipTransfer::download(int parent, const std::string
 		if (errno != EEXIST)
 			break;
 	}
-	return discard({ SdlClipPhase::Failed, SdlClipFailure::Destination });
+	return discard(destinationFailure("renaming a finished file"));
 }
 
 SdlClipTransfer::Outcome SdlClipTransfer::copyEntry(const SdlClipFile& file)
@@ -492,7 +531,7 @@ SdlClipTransfer::Outcome SdlClipTransfer::copyEntry(const SdlClipFile& file)
 		{
 			Descriptor directory(topLevelDirectory(components.front(), true));
 			if (directory.get() < 0)
-				return { SdlClipPhase::Failed, SdlClipFailure::Destination };
+				return destinationFailure("creating a folder");
 			return { SdlClipPhase::Copying, SdlClipFailure::None };
 		}
 		return download(_destination, components.front(), file, true);
@@ -500,11 +539,11 @@ SdlClipTransfer::Outcome SdlClipTransfer::copyEntry(const SdlClipFile& file)
 
 	Descriptor parent(parentDirectory(components));
 	if (parent.get() < 0)
-		return { SdlClipPhase::Failed, SdlClipFailure::Destination };
+		return destinationFailure("creating a folder");
 	if (file.directory)
 	{
 		if ((mkdirat(parent.get(), components.back().c_str(), 0777) != 0) && (errno != EEXIST))
-			return { SdlClipPhase::Failed, SdlClipFailure::Destination };
+			return destinationFailure("creating a folder");
 		return { SdlClipPhase::Copying, SdlClipFailure::None };
 	}
 	return download(parent.get(), components.back(), file, true);
@@ -513,7 +552,8 @@ SdlClipTransfer::Outcome SdlClipTransfer::copyEntry(const SdlClipFile& file)
 SdlClipProgress SdlClipTransfer::run()
 {
 	if (_destination < 0)
-		return finish({ SdlClipPhase::Failed, SdlClipFailure::Destination });
+		return finish({ SdlClipPhase::Failed, SdlClipFailure::Destination,
+		                "opening the destination folder", _destinationError });
 
 	auto outcome = prepare();
 	if (outcome.phase != SdlClipPhase::Copying)

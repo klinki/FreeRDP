@@ -133,9 +133,10 @@ class SdlClipTransfer
 	static constexpr std::uint32_t chunkSize = 1024 * 1024;
 	static constexpr std::chrono::milliseconds reportInterval{ 250 };
 
-	/* destination is an open directory descriptor; the transfer closes it. */
+	/* destination is an open directory descriptor; the transfer closes it. A negative one
+	 * fails the transfer, with destinationError as the reason in the summary. */
 	SdlClipTransfer(SdlClipFileList list, int destination, SdlClipSource& source, Report report,
-	                const std::atomic<bool>& cancelled);
+	                const std::atomic<bool>& cancelled, int destinationError = 0);
 	~SdlClipTransfer();
 	SdlClipTransfer(const SdlClipTransfer&) = delete;
 	SdlClipTransfer& operator=(const SdlClipTransfer&) = delete;
@@ -143,7 +144,11 @@ class SdlClipTransfer
 	/** Runs to completion and returns the terminal snapshot, which is also reported. */
 	SdlClipProgress run();
 
-	/** Opens an absolute directory path without following symbolic links. */
+	/** How run() ended, for the log: reason, step, system error and progress. Never
+	 * contains a file name or path. */
+	[[nodiscard]] std::string summary() const;
+
+	/** Opens an absolute directory path without following symbolic links. Sets errno. */
 	[[nodiscard]] static int openDestination(const std::string& path);
 
   private:
@@ -151,13 +156,17 @@ class SdlClipTransfer
 	{
 		SdlClipPhase phase = SdlClipPhase::Copying;
 		SdlClipFailure failure = SdlClipFailure::None;
+		const char* step = nullptr; /* what failed, for the log */
+		int error = 0;              /* errno of a failed local step */
 	};
 
+	/* Reads errno, so call it right after the step that failed. */
+	[[nodiscard]] static Outcome destinationFailure(const char* step);
 	[[nodiscard]] Outcome prepare();
 	[[nodiscard]] Outcome copyEntry(const SdlClipFile& file);
 	[[nodiscard]] Outcome download(int parent, const std::string& name, const SdlClipFile& file,
 	                               bool unique);
-	[[nodiscard]] Outcome sourceFailure(SdlClipSource::Status status) const;
+	[[nodiscard]] static Outcome sourceFailure(SdlClipSource::Status status, const char* step);
 	[[nodiscard]] int topLevelDirectory(const std::string& name, bool create);
 	[[nodiscard]] int parentDirectory(const std::vector<std::string>& components);
 	void report(bool force);
@@ -165,10 +174,12 @@ class SdlClipTransfer
 
 	SdlClipFileList _list;
 	int _destination;
+	int _destinationError; /* errno when the folder could not be opened */
 	SdlClipSource& _source;
 	Report _report;
 	const std::atomic<bool>& _cancelled;
 	SdlClipProgress _progress;
+	Outcome _ended;
 	Clock::time_point _lastReport{};
 	std::vector<std::pair<std::string, std::string>> _topLevelNames; /* remote, local */
 };

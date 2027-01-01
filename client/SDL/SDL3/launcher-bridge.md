@@ -340,6 +340,12 @@ files already completed. Channel teardown, including automatic reconnect, ends
 the receive as `disconnected` and joins the worker before the channel context is
 released.
 
+The client log (`com.freerdp.client.sdl.cliprdr`) records a failed receive at WARN with
+its `failure`, the step that failed, the system error for a local step, the file's
+index and the bytes copied. Finished and cancelled receives, and refusals that are part
+of normal use (`busy`, `sourceChanged`), are logged at INFO; each refused read at DEBUG.
+These lines never contain file names or paths.
+
 ### Holding an offer
 
 A client advertising `clipboard_hold_v1` lets a launcher that opted in with

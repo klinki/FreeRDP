@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../sdl_clip_transfer.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -233,6 +234,7 @@ static void testCancelAndFailure()
 		const auto result = transfer.run();
 		CHECK(result.phase == SdlClipPhase::Cancelled);
 		CHECK(result.failure == SdlClipFailure::None);
+		CHECK(transfer.summary() == "cancelled, file 2 of 2, 10 of 3145738 bytes");
 		CHECK(exists(root + "/one.bin"));  /* complete files are kept */
 		CHECK(!exists(root + "/two.bin")); /* the incomplete one is removed */
 		CHECK(!hasTemporaryFiles(root));
@@ -247,6 +249,8 @@ static void testCancelAndFailure()
 		const auto result = transfer.run();
 		CHECK(result.phase == SdlClipPhase::Failed);
 		CHECK(result.failure == SdlClipFailure::TimedOut);
+		CHECK(transfer.summary() ==
+		      "failed (timedOut) while reading a file, file 2 of 2, 10 of 3145738 bytes");
 		CHECK(exists(root + "/one 2.bin"));
 		CHECK(!exists(root + "/two.bin"));
 		CHECK(!hasTemporaryFiles(root));
@@ -280,8 +284,24 @@ static void testDestination()
 	SdlClipFileList list;
 	FakeSource source;
 	std::atomic<bool> cancelled{ false };
-	SdlClipTransfer transfer(list, -1, source, {}, cancelled);
+	const int missing = SdlClipTransfer::openDestination(root + "/missing");
+	const int error = errno;
+	SdlClipTransfer transfer(list, missing, source, {}, cancelled, error);
 	CHECK(transfer.run().failure == SdlClipFailure::Destination);
+	CHECK(transfer.summary() == "failed (destination) while opening the destination folder: "
+	                            "No such file or directory, 0 bytes");
+
+	/* A folder that cannot be written. The summary names neither it nor the file. */
+	const FILEDESCRIPTORW files[] = { descriptor("secret.bin", false, 3) };
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+	source.contents[0] = "abc";
+	CHECK(chmod((root + "/real").c_str(), 0500) == 0);
+	SdlClipTransfer denied(list, SdlClipTransfer::openDestination(root + "/real"), source, {},
+	                       cancelled);
+	CHECK(denied.run().failure == SdlClipFailure::Destination);
+	CHECK(denied.summary() == "failed (destination) while creating a file: Permission denied, "
+	                          "file 1 of 1, 0 of 3 bytes");
+	CHECK(chmod((root + "/real").c_str(), 0700) == 0);
 	removeTree(root);
 }
 

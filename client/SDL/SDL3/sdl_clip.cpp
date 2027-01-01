@@ -25,6 +25,7 @@
 #include <iterator>
 #include <algorithm>
 #include <utility>
+#include <cerrno>
 #include <cstring>
 
 #include <winpr/wlog.h>
@@ -277,12 +278,12 @@ namespace
 	class CliprdrClipSource : public SdlClipSource
 	{
 	  public:
-		CliprdrClipSource(CliprdrFileContext* file, HANDLE wake, const std::atomic<bool>& cancelled,
-		                  const std::atomic<bool>& disconnected,
+		CliprdrClipSource(wLog* log, CliprdrFileContext* file, HANDLE wake,
+		                  const std::atomic<bool>& cancelled, const std::atomic<bool>& disconnected,
 		                  const std::atomic<std::uint64_t>& generation, std::uint64_t offer,
 		                  std::optional<UINT32> lock)
-		    : _file(file), _wake(wake), _cancelled(cancelled), _disconnected(disconnected),
-		      _generation(generation), _offer(offer), _lock(lock)
+		    : _log(log), _file(file), _wake(wake), _cancelled(cancelled),
+		      _disconnected(disconnected), _generation(generation), _offer(offer), _lock(lock)
 		{
 		}
 
@@ -361,12 +362,17 @@ namespace
 				case ERROR_NOT_CONNECTED:
 					return Status::Disconnected;
 				default:
+					WLog_Print(_log, WLOG_DEBUG,
+					           "clipboard read refused: entry %" PRIu32 ", offset %" PRIu64
+					           ", error 0x%08" PRIX32,
+					           listIndex, offset, rc);
 					/* The server may not honor the lock: a refusal after the remote clipboard
 					 * moved on is a source change either way. */
 					return (_generation != _offer) ? Status::Changed : Status::Failed;
 			}
 		}
 
+		wLog* _log;
 		CliprdrFileContext* _file;
 		HANDLE _wake;
 		const std::atomic<bool>& _cancelled;
@@ -402,7 +408,7 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		std::unique_lock lock(_mutex);
 		if (!idle(lock))
 		{
-			reportFailure(requestId, SdlClipFailure::Busy);
+			refuseReceive(requestId, SdlClipFailure::Busy, "another receive is running");
 			return;
 		}
 
@@ -410,7 +416,7 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		auto list = currentOffer(offer, file);
 		if (!list || !file || !_wake)
 		{
-			reportFailure(requestId, SdlClipFailure::SourceChanged);
+			refuseReceive(requestId, SdlClipFailure::SourceChanged, "the offer is outdated");
 			return;
 		}
 		start(requestId, destination, file, offer, std::move(*list), nullptr);
@@ -422,20 +428,20 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		std::unique_lock lock(_mutex);
 		if (!idle(lock))
 		{
-			reportFailure(requestId, SdlClipFailure::Busy);
+			refuseReceive(requestId, SdlClipFailure::Busy, "another receive is running");
 			return;
 		}
 
 		const auto hold = _holds.find(holdId);
 		if ((hold == _holds.end()) || !_wake)
 		{
-			reportFailure(requestId, SdlClipFailure::SourceChanged);
+			refuseReceive(requestId, SdlClipFailure::SourceChanged, "the offer is not held");
 			return;
 		}
 		auto list = hold->second->list.single(entry);
 		if (!list)
 		{
-			reportFailure(requestId, SdlClipFailure::Unavailable);
+			refuseReceive(requestId, SdlClipFailure::Unavailable, "the entry is not a file");
 			return;
 		}
 		start(requestId, destination, hold->second->file, hold->second->offer, std::move(*list),
@@ -450,20 +456,19 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 			return;
 		if ((_holds.count(holdId) > 0) || (_holds.size() >= heldOfferLimit))
 		{
-			std::ignore = bridge->sendClipboardListingFailure(holdId, SdlClipFailure::Busy);
+			refuseHold(*bridge, holdId, SdlClipFailure::Busy, "already held, or too many offers are");
 			return;
 		}
 		CliprdrFileContext* file = nullptr;
 		auto list = currentOffer(offer, file);
 		if (!list || !file)
 		{
-			std::ignore =
-			    bridge->sendClipboardListingFailure(holdId, SdlClipFailure::SourceChanged);
+			refuseHold(*bridge, holdId, SdlClipFailure::SourceChanged, "the offer is outdated");
 			return;
 		}
 		if (list->files.size() > heldEntryLimit)
 		{
-			std::ignore = bridge->sendClipboardListingFailure(holdId, SdlClipFailure::Unavailable);
+			refuseHold(*bridge, holdId, SdlClipFailure::Unavailable, "it has too many entries");
 			return;
 		}
 
@@ -472,13 +477,16 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		 * clipboard must still be the offer that was requested. */
 		if (_clip._offer_generation != offer)
 		{
-			std::ignore =
-			    bridge->sendClipboardListingFailure(holdId, SdlClipFailure::SourceChanged);
+			refuseHold(*bridge, holdId, SdlClipFailure::SourceChanged,
+			           "the remote clipboard changed");
 			return;
 		}
 		_holds.emplace(holdId, hold);
 		if (!bridge->sendClipboardListing(holdId, hold->list))
+		{
+			WLog_Print(_clip._log, WLOG_WARN, "clipboard listing could not be sent");
 			_holds.erase(holdId);
+		}
 	}
 
 	/* A running receive of the hold finishes first: it shares the hold. */
@@ -552,6 +560,30 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		std::atomic<bool> _abandoned{ false };
 	};
 
+	/* An outdated offer or a running receive is expected now and then, and the launcher
+	 * asks again. */
+	[[nodiscard]] static DWORD refusalLevel(SdlClipFailure failure)
+	{
+		const bool expected =
+		    (failure == SdlClipFailure::Busy) || (failure == SdlClipFailure::SourceChanged);
+		return expected ? WLOG_INFO : WLOG_WARN;
+	}
+
+	void refuseReceive(const std::string& requestId, SdlClipFailure failure, const char* reason)
+	{
+		WLog_Print(_clip._log, refusalLevel(failure), "clipboard receive refused (%s): %s",
+		           sdlClipFailureName(failure), reason);
+		reportFailure(requestId, failure);
+	}
+
+	void refuseHold(SdlLauncher& bridge, const std::string& holdId, SdlClipFailure failure,
+	                const char* reason)
+	{
+		WLog_Print(_clip._log, refusalLevel(failure), "clipboard listing refused (%s): %s",
+		           sdlClipFailureName(failure), reason);
+		std::ignore = bridge.sendClipboardListingFailure(holdId, failure);
+	}
+
 	[[nodiscard]] std::optional<SdlClipFileList> currentOffer(std::uint64_t offer,
 	                                                          CliprdrFileContext*& file)
 	{
@@ -607,26 +639,30 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		if (!hold && (_clip._offer_generation != offer))
 		{
 			_ended = true;
-			reportFailure(requestId, SdlClipFailure::SourceChanged);
+			refuseReceive(requestId, SdlClipFailure::SourceChanged,
+			              "the remote clipboard changed");
 		}
 		else
 		{
-			CliprdrClipSource source(file, _wake, _cancelled, _disconnected,
+			WLog_Print(_clip._log, WLOG_DEBUG, "clipboard receive started: %" PRIuz " files, %s",
+			           list.fileCount, lock ? "locked" : "not locked");
+			CliprdrClipSource source(_clip._log, file, _wake, _cancelled, _disconnected,
 			                         _clip._offer_generation, offer, lock);
+			const int folder = SdlClipTransfer::openDestination(destination);
+			const int folderError = (folder < 0) ? errno : 0;
 			SdlClipTransfer transfer(
-			    std::move(list), SdlClipTransfer::openDestination(destination), source,
+			    std::move(list), folder, source,
 			    [this, &requestId](const SdlClipProgress& progress)
 			    {
 				    if (progress.terminal())
 					    _ended = true;
 				    reportTransfer(requestId, progress);
 			    },
-			    _cancelled);
+			    _cancelled, folderError);
 			const auto result = transfer.run();
-			WLog_Print(_clip._log, WLOG_INFO, "clipboard receive ended: %s %s",
-			           sdlClipPhaseName(result.phase),
-			           result.phase == SdlClipPhase::Failed ? sdlClipFailureName(result.failure)
-			                                                : "");
+			WLog_Print(_clip._log,
+			           (result.phase == SdlClipPhase::Failed) ? WLOG_WARN : WLOG_INFO,
+			           "clipboard receive %s", transfer.summary().c_str());
 		}
 
 		if (!hold && lock && !_disconnected)
