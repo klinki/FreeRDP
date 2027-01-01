@@ -73,7 +73,7 @@ class SdlClipUpload
 	                           std::uint64_t length, const std::string& name, Clock::time_point now)
 	{
 		const auto found = _pastes.find(lock);
-		if (found == _pastes.end() || index >= found->second.files.size())
+		if (found == _pastes.end() || index >= found->second.files.size() || found->second.cancelled)
 			return {};
 		auto& paste = found->second;
 		auto& file = paste.files[index];
@@ -94,6 +94,29 @@ class SdlClipUpload
 		paste.reported = now;
 		progress.sequence++;
 		return { { paste.id, progress } };
+	}
+
+	/** Stops a reported paste: the server may no longer read its files. Ends its reports. */
+	[[nodiscard]] Reports cancel(const std::string& id)
+	{
+		for (auto& [lock, paste] : _pastes)
+		{
+			if (paste.id != id || paste.cancelled)
+				continue;
+			paste.cancelled = true;
+			paste.progress.phase = SdlClipPhase::Cancelled;
+			paste.progress.sequence++;
+			return { { paste.id, paste.progress } };
+		}
+		return {};
+	}
+
+	/** Whether the server may read. It may not go on with a cancelled paste, including the files
+	 * it has not started yet, but it can paste the same files again. */
+	[[nodiscard]] bool allows(std::uint32_t lock, std::size_t index, std::uint64_t offset) const
+	{
+		const auto found = _pastes.find(lock);
+		return found == _pastes.end() || !found->second.cancelled || !follows(lock, index, offset);
 	}
 
 	/** The server released the files. */
@@ -121,6 +144,7 @@ class SdlClipUpload
 		std::vector<File> files;
 		std::size_t finished = 0;
 		SdlClipProgress progress;
+		bool cancelled = false; /* kept to refuse the rest of its reads */
 		Clock::time_point started;
 		Clock::time_point reported;
 	};
@@ -129,8 +153,8 @@ class SdlClipUpload
 	{
 		auto paste = std::move(found->second);
 		_pastes.erase(found);
-		if (paste.progress.sequence == 0)
-			return {}; /* never reported */
+		if (paste.progress.sequence == 0 || paste.cancelled)
+			return {}; /* never reported, or its end already was */
 		paste.progress.phase = phase;
 		paste.progress.sequence++;
 		return { { paste.id, paste.progress } };

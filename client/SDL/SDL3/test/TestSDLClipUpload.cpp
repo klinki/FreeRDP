@@ -77,5 +77,31 @@ int main()
 		check(upload.begin(4, { 10 }, start).empty());
 		check(upload.read(4, 7, 0, 5, "x", start).empty());
 	}
+	{
+		// A cancel ends the reports and refuses the rest of the paste, also its other files.
+		SdlClipUpload upload;
+		check(upload.begin(1, { 100, 50 }, start).empty());
+		auto reports = upload.read(1, 0, 0, 40, "a", start + 2s);
+		check(reports.size() == 1 && upload.allows(1, 0, 40));
+		const auto id = reports[0].id;
+		check(upload.cancel("upload-9").empty() && upload.allows(1, 0, 40));
+		reports = upload.cancel(id);
+		check(reports.size() == 1 && reports[0].id == id && reports[0].progress.sequence == 2);
+		check(reports[0].progress.phase == SdlClipPhase::Cancelled);
+		check(reports[0].progress.completedBytes == 40);
+		check(!upload.allows(1, 0, 40) && !upload.allows(1, 1, 0));
+		// A read that was already answered, and a second cancel, say nothing more.
+		check(upload.read(1, 0, 40, 40, "a", start + 3s).empty());
+		check(upload.cancel(id).empty());
+		// Other pastes go on, and so does a new paste of the same files.
+		check(upload.allows(2, 0, 0));
+		check(upload.allows(1, 0, 0) && !upload.follows(1, 0, 0));
+		check(upload.begin(1, { 100, 50 }, start + 4s).empty());
+		check(upload.allows(1, 0, 40) && upload.allows(1, 1, 0));
+		reports = upload.read(1, 0, 0, 40, "a", start + 6s);
+		check(reports.size() == 1 && reports[0].id != id);
+		check(upload.cancel(reports[0].id).size() == 1);
+		check(upload.stop(1).empty() && upload.allows(1, 0, 40));
+	}
 	return 0;
 }

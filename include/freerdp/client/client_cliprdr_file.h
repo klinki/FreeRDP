@@ -157,13 +157,17 @@ extern "C"
 		size_t length;
 	} CLIPRDR_LOCAL_FILE_READ;
 
+	/** Whether the server may read on. FALSE fails its request, which ends the copy there. */
+	typedef BOOL (*cliprdr_local_file_allow_fn)(void* userdata, UINT32 clipDataId, UINT32 listIndex,
+	                                            UINT64 offset);
 	typedef void (*cliprdr_local_file_read_fn)(void* userdata, const CLIPRDR_LOCAL_FILE_READ* read);
 	typedef void (*cliprdr_local_files_unlocked_fn)(void* userdata, UINT32 clipDataId);
 
-	/** Reports what the server reads from local clipboard files, and when it unlocks them. Called
-	 * on the clipboard channel thread. Set it before \b cliprdr_file_context_init. */
+	/** Decides about and reports what the server reads from local clipboard files, and reports
+	 * when it unlocks them. Each callback is optional. Called on the clipboard channel thread.
+	 * Set them before \b cliprdr_file_context_init. */
 	FREERDP_API void cliprdr_file_context_set_local_read_callbacks(
-	    CliprdrFileContext* file, cliprdr_local_file_read_fn read,
+	    CliprdrFileContext* file, cliprdr_local_file_allow_fn allow, cliprdr_local_file_read_fn read,
 	    cliprdr_local_files_unlocked_fn unlocked, void* userdata);
 
 	/** The path of an announced local file or folder. Only valid within a read callback. */

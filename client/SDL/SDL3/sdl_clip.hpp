@@ -193,6 +193,8 @@ class sdlClip
 	/* Changes with every remote clipboard change; read by the receive worker. */
 	std::atomic<std::uint64_t> _offer_generation{ 0 };
 	/* Called on the channel thread while the server pastes local files. */
+	static BOOL localFileAllowed(void* userdata, UINT32 clipDataId, UINT32 listIndex, UINT64 offset);
+	void cancelUpload(const std::string& id);
 	static void localFileRead(void* userdata, const CLIPRDR_LOCAL_FILE_READ* read);
 	static void localFilesUnlocked(void* userdata, UINT32 clipDataId);
 	std::mutex _upload_lock;

@@ -365,8 +365,12 @@ paste without events for several seconds as ended, and as running again when ano
 event arrives. Within a paste Windows leaves well under a second between two reads.
 
 Pastes that take less than a second are not reported. After that, events are sent at
-most four times per second, and the last one always. There is no command to cancel
-a paste: that is done on the server.
+most four times per second, and the last one always.
+
+`clipboard_cancel` with the `requestId` of a paste ends it: a `cancelled` event follows at
+once, and the client fails every further read of that paste, also of files that were not
+started. RDP has no message to cancel a paste, so the server reports a copy error to its
+user. Reading a file again from its start begins a new paste, which is allowed.
 
 ### Holding an offer
 

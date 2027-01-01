@@ -217,6 +217,7 @@ struct cliprdr_file_context
 	UINT32 local_lock_id;
 
 	wHashTable* local_streams;
+	cliprdr_local_file_allow_fn local_allow;
 	cliprdr_local_file_read_fn local_read;
 	cliprdr_local_files_unlocked_fn local_unlocked;
 	void* local_userdata;
@@ -1965,7 +1966,12 @@ static UINT cliprdr_file_context_server_file_range_request(
 	const UINT64 offset = (((UINT64)fileContentsRequest->nPositionHigh) << 32) |
 	                      ((UINT64)fileContentsRequest->nPositionLow);
 
-	CliprdrLocalFile* rfile =
+	CliprdrLocalFile* rfile = nullptr;
+	if (file->local_allow && !file->local_allow(file->local_userdata, fileContentsRequest->clipDataId,
+	                                            fileContentsRequest->listIndex, offset))
+		goto fail;
+
+	rfile =
 	    file_for_request(file, fileContentsRequest->clipDataId, fileContentsRequest->listIndex);
 	if (!rfile)
 		goto fail;
@@ -3176,11 +3182,13 @@ UINT cliprdr_file_context_request_contents(CliprdrFileContext* file, UINT32 list
 }
 
 void cliprdr_file_context_set_local_read_callbacks(CliprdrFileContext* file,
+                                                   cliprdr_local_file_allow_fn allow,
                                                    cliprdr_local_file_read_fn read,
                                                    cliprdr_local_files_unlocked_fn unlocked,
                                                    void* userdata)
 {
 	WINPR_ASSERT(file);
+	file->local_allow = allow;
 	file->local_read = read;
 	file->local_unlocked = unlocked;
 	file->local_userdata = userdata;

@@ -492,11 +492,16 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 
 	void cancelClipboardFiles(const std::string& requestId) override
 	{
-		std::lock_guard lock(_mutex);
-		if (!_running || (requestId != _requestId))
-			return;
-		_cancelled = true;
-		std::ignore = SetEvent(_wake);
+		{
+			std::lock_guard lock(_mutex);
+			if (_running && (requestId == _requestId))
+			{
+				_cancelled = true;
+				std::ignore = SetEvent(_wake);
+				return;
+			}
+		}
+		_clip.cancelUpload(requestId);
 	}
 
 	/* Ends a running receive as disconnected and waits for it. Call before the channel
@@ -744,6 +749,23 @@ static void reportUploads(const SdlClipUpload::Reports& reports)
 	}
 }
 
+/* The server has no cancel message. It gives up the copy when a read fails. */
+void sdlClip::cancelUpload(const std::string& id)
+{
+	std::scoped_lock lock(_upload_lock);
+	const auto reports = _upload.cancel(id);
+	if (!reports.empty())
+		WLog_Print(_log, WLOG_INFO, "paste of local files cancelled by the launcher");
+	reportUploads(reports);
+}
+
+BOOL sdlClip::localFileAllowed(void* userdata, UINT32 clipDataId, UINT32 listIndex, UINT64 offset)
+{
+	auto clip = static_cast<sdlClip*>(userdata);
+	std::scoped_lock lock(clip->_upload_lock);
+	return clip->_upload.allows(clipDataId, listIndex, offset) ? TRUE : FALSE;
+}
+
 void sdlClip::localFileRead(void* userdata, const CLIPRDR_LOCAL_FILE_READ* read)
 {
 	auto clip = static_cast<sdlClip*>(userdata);
@@ -834,7 +856,8 @@ bool sdlClip::init(CliprdrClientContext* clip)
 	_transfers = cliprdr_file_context_uses_native_pasteboard() && bridge &&
 	             bridge->clipboardTransfersEnabled();
 	cliprdr_file_context_set_data_locking(_file, _transfers);
-	cliprdr_file_context_set_local_read_callbacks(_file, _transfers ? localFileRead : nullptr,
+	cliprdr_file_context_set_local_read_callbacks(_file, _transfers ? localFileAllowed : nullptr,
+	                                              _transfers ? localFileRead : nullptr,
 	                                              _transfers ? localFilesUnlocked : nullptr, this);
 #endif
 	clip->custom = this;
