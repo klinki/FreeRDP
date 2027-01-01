@@ -168,6 +168,7 @@ class sdlClip
 	std::atomic<bool> _sync = false;
 	HANDLE _event = nullptr;
 	Uint64 _last_timestamp = 0;
+	bool _format_list_sent = false; /* on the current channel */
 
 	std::vector<CliprdrFormat> _serverFormats;
 	CriticalSection _lock;

@@ -343,7 +343,8 @@ of locking and before the first file data, because the lock may then cover the n
 files. Each
 file range waits up to 120 seconds, which leaves time for an online-only file to
 download on the server. The worker never follows symbolic links or overwrites:
-names that already exist get a suffix as in Windows (`Report (2).pdf`).
+names that already exist get a suffix as in Windows (`Report (2).pdf`), but never the name
+of another copied file.
 Each file is written under a hidden temporary name and renamed into place
 without replacement once complete, with its remote modification time.
 Cancellation, failure or disconnect removes the incomplete file and keeps the

@@ -170,6 +170,32 @@ static void testFileList()
 	}
 }
 
+/* A numbered name must not take the name of another copied file. */
+static void testSameNames()
+{
+	const auto root = makeTemporaryDirectory();
+	const FILEDESCRIPTORW files[] = { descriptor("Report.pdf", false, 3),
+		                              descriptor("Report.pdf", false, 3),
+		                              descriptor("report (2).pdf", false, 3),
+		                              descriptor("Report.pdf", false, 3) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+
+	FakeSource source;
+	source.contents[0] = "one";
+	source.contents[1] = "two";
+	source.contents[2] = "own";
+	source.contents[3] = "six";
+	std::atomic<bool> cancelled{ false };
+	SdlClipTransfer transfer(list, SdlClipTransfer::openDestination(root), source,
+	                         [](const SdlClipProgress&) {}, cancelled);
+	CHECK(transfer.run().phase == SdlClipPhase::Finished);
+	CHECK(readFile(root + "/Report.pdf") == "one");
+	CHECK(readFile(root + "/Report (3).pdf") == "two");
+	CHECK(readFile(root + "/report (2).pdf") == "own");
+	CHECK(readFile(root + "/Report (4).pdf") == "six");
+}
+
 static void testTransfer()
 {
 	const auto root = makeTemporaryDirectory();
@@ -399,6 +425,7 @@ int main()
 	testFileList();
 	testSingleFile();
 	testSelection();
+	testSameNames();
 	testTransfer();
 	testCancelAndFailure();
 	testDestination();

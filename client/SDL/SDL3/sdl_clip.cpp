@@ -1138,11 +1138,14 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 		return true;
 	}
 
+	bool emptyServer = false;
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
 	/* The launcher offers remote files to macOS applications itself. Announcing them would
 	 * replace the clipboard they come from. Any other session, and a new channel, gets an
 	 * empty format list: its server must not keep offering what the Mac had before. */
-	if (const auto hold = remoteFilesOnPasteboard())
+	const auto hold = remoteFilesOnPasteboard();
+	emptyServer = hold.has_value();
+	if (hold)
 	{
 		if (!ev.owner && _receiver->isOwnHold(*hold))
 		{
@@ -1280,6 +1283,12 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 	if (cliprdr_file_context_notify_new_client_format_list(_file) != CHANNEL_RC_OK)
 		return false;
 
+	/* A local clipboard without a usable format leaves the server clipboard alone. Only the
+	 * first list of a channel, which completes its setup, may be empty for that reason. */
+	if (clientFormats.empty() && !emptyServer && _format_list_sent)
+		return true;
+	_format_list_sent = true;
+
 	WINPR_ASSERT(_ctx);
 	WINPR_ASSERT(_ctx->ClientFormatList);
 	return _ctx->ClientFormatList(_ctx, &formatList) == CHANNEL_RC_OK;
@@ -1299,6 +1308,10 @@ UINT sdlClip::MonitorReady(CliprdrClientContext* context, const CLIPRDR_MONITOR_
 	if (ret != CHANNEL_RC_OK)
 		return ret;
 
+	{
+		std::scoped_lock lock(clipboard->_lock);
+		clipboard->_format_list_sent = false;
+	}
 	clipboard->_sync = true;
 	SDL_Event ev = {};
 	ev.clipboard.type = SDL_EVENT_CLIPBOARD_UPDATE;

@@ -74,6 +74,15 @@ namespace
 		return components;
 	}
 
+	/* Mac volumes usually ignore case. */
+	std::string lowerCase(std::string text)
+	{
+		for (auto& c : text)
+			if (c >= 'A' && c <= 'Z')
+				c = static_cast<char>(c - 'A' + 'a');
+		return text;
+	}
+
 	/* As Windows names them: "Report.pdf", "Report (2).pdf", "Report (3).pdf". */
 	std::string candidateName(const std::string& name, unsigned attempt, bool directory)
 	{
@@ -326,6 +335,8 @@ SdlClipTransfer::SdlClipTransfer(SdlClipFileList list, int destination, SdlClipS
       _source(source),
       _report(std::move(report)), _cancelled(cancelled)
 {
+	for (const auto& file : _list.files)
+		_listedNames.insert(lowerCase(file.path.substr(0, file.path.find('/'))));
 }
 
 SdlClipTransfer::~SdlClipTransfer()
@@ -460,6 +471,11 @@ SdlClipTransfer::Outcome SdlClipTransfer::prepare()
 	return { SdlClipPhase::Copying, SdlClipFailure::None };
 }
 
+bool SdlClipTransfer::takenByList(const std::string& candidate, unsigned attempt) const
+{
+	return (attempt > 1) && (_listedNames.count(lowerCase(candidate)) > 0);
+}
+
 int SdlClipTransfer::topLevelDirectory(const std::string& name, bool create)
 {
 	for (const auto& [remote, local] : _topLevelNames)
@@ -470,6 +486,8 @@ int SdlClipTransfer::topLevelDirectory(const std::string& name, bool create)
 	for (unsigned attempt = 1; attempt <= maxNameAttempts; attempt++)
 	{
 		const auto local = candidateName(name, attempt, true);
+		if (takenByList(local, attempt))
+			continue;
 		if (mkdirat(_destination, local.c_str(), 0777) == 0)
 		{
 			_topLevelNames.emplace_back(name, local);
@@ -553,6 +571,8 @@ SdlClipTransfer::Outcome SdlClipTransfer::download(int parent, const std::string
 	for (unsigned attempt = 1; attempt <= (unique ? maxNameAttempts : 1); attempt++)
 	{
 		const auto local = candidateName(name, attempt, false);
+		if (unique && takenByList(local, attempt))
+			continue;
 		if (renameatx_np(parent, temporary, parent, local.c_str(), RENAME_EXCL) == 0)
 			return { SdlClipPhase::Copying, SdlClipFailure::None };
 		if (errno != EEXIST)

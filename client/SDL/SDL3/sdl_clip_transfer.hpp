@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -172,6 +173,8 @@ class SdlClipTransfer
 	[[nodiscard]] Outcome download(int parent, const std::string& name, const SdlClipFile& file,
 	                               bool unique);
 	[[nodiscard]] static Outcome sourceFailure(SdlClipSource::Status status, const char* step);
+	/* Whether a numbered name belongs to another entry of the list. */
+	[[nodiscard]] bool takenByList(const std::string& candidate, unsigned attempt) const;
 	[[nodiscard]] int topLevelDirectory(const std::string& name, bool create);
 	[[nodiscard]] int parentDirectory(const std::vector<std::string>& components);
 	void report(bool force);
@@ -187,4 +190,5 @@ class SdlClipTransfer
 	Outcome _ended;
 	Clock::time_point _lastReport{};
 	std::vector<std::pair<std::string, std::string>> _topLevelNames; /* remote, local */
+	std::set<std::string> _listedNames; /* top-level names of the list, in lower case */
 };
