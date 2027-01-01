@@ -147,6 +147,30 @@ extern "C"
 	    CliprdrFileContext* file, UINT32 listIndex, UINT32 flags, UINT64 offset, UINT32 size,
 	    const UINT32* clipDataId, HANDLE cancel, UINT32 timeout, BYTE** pdata, UINT32* plen);
 
+	/** A range of a local file that was just sent to the server. */
+	typedef struct
+	{
+		UINT32 clipDataId; /* the lock the server reads under, 0 without one */
+		UINT32 listIndex;  /* index in the announced file list */
+		size_t count;      /* entries in that list */
+		UINT64 offset;
+		size_t length;
+	} CLIPRDR_LOCAL_FILE_READ;
+
+	typedef void (*cliprdr_local_file_read_fn)(void* userdata, const CLIPRDR_LOCAL_FILE_READ* read);
+	typedef void (*cliprdr_local_files_unlocked_fn)(void* userdata, UINT32 clipDataId);
+
+	/** Reports what the server reads from local clipboard files, and when it unlocks them. Called
+	 * on the clipboard channel thread. Set it before \b cliprdr_file_context_init. */
+	FREERDP_API void cliprdr_file_context_set_local_read_callbacks(
+	    CliprdrFileContext* file, cliprdr_local_file_read_fn read,
+	    cliprdr_local_files_unlocked_fn unlocked, void* userdata);
+
+	/** The path of an announced local file or folder. Only valid within a read callback. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API const char* cliprdr_file_context_get_local_path(CliprdrFileContext* file,
+	                                                            UINT32 clipDataId, size_t index);
+
 	/** Advertises clipboard data locking and allows cliprdr_file_context_lock_remote_data. Off
 	 * by default; call it before the client capabilities are sent. Only builds with native
 	 * pasteboard support implement it. */

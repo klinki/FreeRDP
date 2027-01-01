@@ -36,6 +36,7 @@
 #include "sdl_context.hpp"
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
 #include <thread>
+#include <sys/stat.h>
 #include "sdl_launcher.hpp"
 #endif
 
@@ -712,6 +713,53 @@ void sdlClip::publishOffer(const SdlClipFileList* list, bool inFinder, std::uint
 	if (auto bridge = SdlLauncher::active(); bridge && bridge->clipboardTransfersEnabled())
 		std::ignore = bridge->sendClipboardFiles(generation, list, inFinder);
 }
+
+static void reportUploads(const SdlClipUpload::Reports& reports)
+{
+	auto bridge = SdlLauncher::active();
+	for (const auto& report : reports)
+	{
+		if (bridge)
+			std::ignore = bridge->sendClipboardUpload(report.id, report.progress);
+	}
+}
+
+void sdlClip::localFileRead(void* userdata, const CLIPRDR_LOCAL_FILE_READ* read)
+{
+	auto clip = static_cast<sdlClip*>(userdata);
+	const auto path =
+	    cliprdr_file_context_get_local_path(clip->_file, read->clipDataId, read->listIndex);
+	if (!path)
+		return;
+
+	const auto now = SdlClipUpload::Clock::now();
+	std::scoped_lock lock(clip->_upload_lock);
+	if (!clip->_upload.follows(read->clipDataId, read->listIndex, read->offset))
+	{
+		/* A paste starts at the beginning of a file. Anything else is the rest of an old one. */
+		if (read->offset != 0)
+			return;
+		std::vector<std::uint64_t> sizes(read->count);
+		for (size_t x = 0; x < sizes.size(); x++)
+		{
+			struct stat info = {};
+			const auto name = cliprdr_file_context_get_local_path(clip->_file, read->clipDataId, x);
+			if (name && (stat(name, &info) == 0) && S_ISREG(info.st_mode) && (info.st_size > 0))
+				sizes[x] = static_cast<std::uint64_t>(info.st_size);
+		}
+		reportUploads(clip->_upload.begin(read->clipDataId, sizes, now));
+	}
+	const std::string name = path;
+	reportUploads(clip->_upload.read(read->clipDataId, read->listIndex, read->offset, read->length,
+	                                 name.substr(name.find_last_of('/') + 1), now));
+}
+
+void sdlClip::localFilesUnlocked(void* userdata, UINT32 clipDataId)
+{
+	auto clip = static_cast<sdlClip*>(userdata);
+	std::scoped_lock lock(clip->_upload_lock);
+	reportUploads(clip->_upload.stop(clipDataId));
+}
 #endif
 
 sdlClip::sdlClip(SdlContext* sdl)
@@ -766,6 +814,8 @@ bool sdlClip::init(CliprdrClientContext* clip)
 	_transfers = cliprdr_file_context_uses_native_pasteboard() && bridge &&
 	             bridge->clipboardTransfersEnabled();
 	cliprdr_file_context_set_data_locking(_file, _transfers);
+	cliprdr_file_context_set_local_read_callbacks(_file, _transfers ? localFileRead : nullptr,
+	                                              _transfers ? localFilesUnlocked : nullptr, this);
 #endif
 	clip->custom = this;
 	_ctx->MonitorReady = sdlClip::MonitorReady;
@@ -805,6 +855,10 @@ bool sdlClip::uninit(CliprdrClientContext* clip)
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
 	withdrawOffer();
 	_offer_generation = 0;
+	{
+		std::scoped_lock uploads(_upload_lock);
+		_upload.disconnect();
+	}
 #endif
 	if (!cliprdr_file_context_uninit(_file, _ctx))
 		return false;

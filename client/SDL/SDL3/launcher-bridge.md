@@ -348,6 +348,26 @@ index and the bytes copied. Finished and cancelled receives, and refusals that a
 of normal use (`busy`, `sourceChanged`), are logged at INFO; each refused read at DEBUG.
 These lines never contain file names or paths.
 
+### Progress of local files pasted on the server
+
+With `start.clipboardTransfers`, the client also reports when the server reads files
+that were copied on the Mac. `clipboard_upload` events carry a `requestId` made up by
+the client, one per paste, and a `clipboardTransfer` object with the same fields as
+above. `phase` is `copying`, then `finished` or `cancelled`; `totalBytes`, `fileCount`
+and `fileIndex` count the files that are not empty.
+
+The server only asks for file ranges, so the client infers the rest. A paste starts
+with the first read at the start of a file and is finished once every file was read to
+its end. It is cancelled when the server unlocks the files earlier, or reads a file
+from its start again, which begins a new paste. Windows usually keeps the files locked
+until the next copy, even after a cancelled paste, so a launcher should also treat a
+paste without events for several seconds as ended, and as running again when another
+event arrives. Within a paste Windows leaves well under a second between two reads.
+
+Pastes that take less than a second are not reported. After that, events are sent at
+most four times per second, and the last one always. There is no command to cancel
+a paste: that is done on the server.
+
 ### Holding an offer
 
 A client advertising `clipboard_hold_v1` lets a launcher that opted in with

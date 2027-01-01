@@ -96,6 +96,8 @@ class SdlLauncher
 	// The remote clipboard's current file offer; offer 0 means it holds no files.
 	bool sendClipboardFiles(uint64_t offer, const SdlClipFileList* list, bool inFinder);
 	bool sendClipboardTransfer(const std::string& requestId, const SdlClipProgress& progress);
+	// Progress of local files the server pastes. The ID is made up by the client.
+	bool sendClipboardUpload(const std::string& uploadId, const SdlClipProgress& progress);
 	// Answers clipboard_hold (clipboard_hold_v1): the held files, or why they cannot be held.
 	static constexpr size_t clipboardListingPage = 256;
 	bool sendClipboardListing(const std::string& holdId, const SdlClipFileList& list);
@@ -108,6 +110,8 @@ class SdlLauncher
 
   private:
 	Json message(const char* type);
+	bool sendClipboardProgress(const char* type, const std::string& requestId,
+	                           const SdlClipProgress& progress);
 	Json request(Json event, const char* responseType);
 	bool send(Json event);
 	void readLoop();

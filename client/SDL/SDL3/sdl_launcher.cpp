@@ -675,7 +675,16 @@ bool SdlLauncher::sendClipboardFiles(uint64_t offer, const SdlClipFileList* list
 bool SdlLauncher::sendClipboardTransfer(const std::string& requestId,
                                         const SdlClipProgress& progress)
 {
-	auto event = message("clipboard_transfer");
+	return sendClipboardProgress("clipboard_transfer", requestId, progress);
+}
+bool SdlLauncher::sendClipboardUpload(const std::string& uploadId, const SdlClipProgress& progress)
+{
+	return _clipboardTransfers && sendClipboardProgress("clipboard_upload", uploadId, progress);
+}
+bool SdlLauncher::sendClipboardProgress(const char* type, const std::string& requestId,
+                                        const SdlClipProgress& progress)
+{
+	auto event = message(type);
 	if (!event)
 		return false;
 	text(event.get(), "requestId", requestId.c_str());

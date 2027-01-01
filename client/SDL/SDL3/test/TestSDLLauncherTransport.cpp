@@ -464,6 +464,7 @@ namespace
 			require(!c.bridge->clipboardTransfersEnabled(), "Clipboard transfers enabled by default");
 			SdlClipFileList list;
 			require(!c.bridge->sendClipboardFiles(1, &list, false), "Files announced without opt-in");
+			require(!c.bridge->sendClipboardUpload("upload-1", {}), "Upload reported without opt-in");
 			c.command("clipboard_receive", ",\"requestId\":\"r1\",\"clipboardDestination\":\"/tmp\","
 			                               "\"clipboardOffer\":3");
 			requireTransferFailure(c, "r1", "unavailable");
@@ -550,6 +551,13 @@ namespace
 			            getString(transfer, "fileName") == "a.txt" &&
 			            !WINPR_JSON_GetObjectItemCaseSensitive(transfer, "failure"),
 			        "Wrong progress event");
+			require(c.bridge->sendClipboardUpload("upload-1", progress), "Upload not sent");
+			event = c.next();
+			transfer = WINPR_JSON_GetObjectItemCaseSensitive(event.get(), "clipboardTransfer");
+			require(getString(event.get(), "type") == "clipboard_upload" &&
+			            getString(event.get(), "requestId") == "upload-1" &&
+			            getNumber(transfer, "completedBytes") == 10,
+			        "Wrong upload event");
 			progress.sequence = 5;
 			progress.phase = SdlClipPhase::Failed;
 			progress.failure = SdlClipFailure::TimedOut;

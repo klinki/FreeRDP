@@ -148,7 +148,7 @@ if(WITH_LAUNCHER_BRIDGE AND APPLE AND WITH_WINPR_JSON)
   set(SDL_LAUNCHER_BRIDGE_ENABLED ON)
   set(CMAKE_OBJCXX_STANDARD 17)
   list(APPEND SRCS sdl_launcher.cpp sdl_launcher.hpp sdl_launcher_macos.mm
-       sdl_clip_transfer.cpp sdl_clip_transfer.hpp)
+       sdl_clip_transfer.cpp sdl_clip_transfer.hpp sdl_clip_upload.hpp)
   list(APPEND LIBS "-framework CoreGraphics" "-framework CoreFoundation" "-framework ColorSync" "-framework ImageIO" "-framework AppKit")
   add_compile_definitions(WITH_SDL_LAUNCHER_BRIDGE)
 endif()
@@ -240,6 +240,13 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
                         "${TESTING_OUTPUT_DIRECTORY}")
   add_test(NAME TestSDLRenderMetrics COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLRenderMetrics)
   set_property(TARGET TestSDLRenderMetrics PROPERTY FOLDER "FreeRDP/Client/Test")
+
+  add_executable(TestSDLClipUpload test/TestSDLClipUpload.cpp)
+  target_link_libraries(TestSDLClipUpload PRIVATE winpr freerdp)
+  set_target_properties(TestSDLClipUpload PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                                     "${TESTING_OUTPUT_DIRECTORY}")
+  add_test(NAME TestSDLClipUpload COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLClipUpload)
+  set_property(TARGET TestSDLClipUpload PROPERTY FOLDER "FreeRDP/Client/Test")
 
   add_executable(TestSDLFileOffer test/TestSDLFileOffer.cpp)
   set_target_properties(TestSDLFileOffer PROPERTIES RUNTIME_OUTPUT_DIRECTORY

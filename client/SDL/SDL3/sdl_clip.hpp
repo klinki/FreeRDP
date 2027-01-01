@@ -40,7 +40,9 @@
 #include <optional>
 
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
+#include <mutex>
 #include "sdl_clip_transfer.hpp"
+#include "sdl_clip_upload.hpp"
 class SdlClipReceiver;
 #endif
 
@@ -190,6 +192,11 @@ class sdlClip
 	std::uint64_t _announced_offer = 0;
 	/* Changes with every remote clipboard change; read by the receive worker. */
 	std::atomic<std::uint64_t> _offer_generation{ 0 };
+	/* Called on the channel thread while the server pastes local files. */
+	static void localFileRead(void* userdata, const CLIPRDR_LOCAL_FILE_READ* read);
+	static void localFilesUnlocked(void* userdata, UINT32 clipDataId);
+	std::mutex _upload_lock;
+	SdlClipUpload _upload; /* guarded by _upload_lock */
 #endif
 
 	struct cache_entry

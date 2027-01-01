@@ -217,6 +217,9 @@ struct cliprdr_file_context
 	UINT32 local_lock_id;
 
 	wHashTable* local_streams;
+	cliprdr_local_file_read_fn local_read;
+	cliprdr_local_files_unlocked_fn local_unlocked;
+	void* local_userdata;
 	wLog* log;
 	void* clipboard;
 	CliprdrClientContext* context;
@@ -1981,6 +1984,17 @@ static UINT cliprdr_file_context_server_file_range_request(
 		free(data);
 
 		cliprdr_local_file_try_close(rfile, rc, offset, fileContentsRequest->cbRequested);
+		if (file->local_read && (rc == CHANNEL_RC_OK) && (r > 0))
+		{
+			const CliprdrLocalStream* stream =
+			    HashTable_GetItemValue(file->local_streams, &fileContentsRequest->clipDataId);
+			const CLIPRDR_LOCAL_FILE_READ read = { .clipDataId = fileContentsRequest->clipDataId,
+				                                   .listIndex = fileContentsRequest->listIndex,
+				                                   .count = stream ? stream->count : 0,
+				                                   .offset = offset,
+				                                   .length = r };
+			file->local_read(file->local_userdata, &read);
+		}
 		HashTable_Unlock(file->local_streams);
 		return rc;
 	}
@@ -2049,6 +2063,8 @@ static UINT cliprdr_file_context_unlock(CliprdrClientContext* context,
 	WINPR_ASSERT(context);
 	WINPR_ASSERT(unlockClipboardData);
 	CliprdrFileContext* file = (context->custom);
+	if (file->local_unlocked)
+		file->local_unlocked(file->local_userdata, unlockClipboardData->clipDataId);
 	return change_lock(file, unlockClipboardData->clipDataId, FALSE);
 }
 
@@ -3157,6 +3173,30 @@ UINT cliprdr_file_context_request_contents(CliprdrFileContext* file, UINT32 list
 	*plen = 0;
 	return ERROR_NOT_SUPPORTED;
 #endif
+}
+
+void cliprdr_file_context_set_local_read_callbacks(CliprdrFileContext* file,
+                                                   cliprdr_local_file_read_fn read,
+                                                   cliprdr_local_files_unlocked_fn unlocked,
+                                                   void* userdata)
+{
+	WINPR_ASSERT(file);
+	file->local_read = read;
+	file->local_unlocked = unlocked;
+	file->local_userdata = userdata;
+}
+
+const char* cliprdr_file_context_get_local_path(CliprdrFileContext* file, UINT32 clipDataId,
+                                                size_t index)
+{
+	WINPR_ASSERT(file);
+	const char* name = nullptr;
+	HashTable_Lock(file->local_streams);
+	const CliprdrLocalStream* stream = HashTable_GetItemValue(file->local_streams, &clipDataId);
+	if (stream && (index < stream->count))
+		name = stream->files[index].name;
+	HashTable_Unlock(file->local_streams);
+	return name;
 }
 
 void cliprdr_file_context_set_data_locking(CliprdrFileContext* file, BOOL enabled)
