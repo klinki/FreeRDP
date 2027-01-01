@@ -71,6 +71,7 @@ struct rdp_multitransport
 	/* client-side data */
 	CRITICAL_SECTION lock;
 	HANDLE event;
+	HANDLE writable; /* set when a sender that waits for the tunnel has to look again */
 	wQueue* events;
 	rdpEmt* reliable;
 	FreeRDP_MultitransportTunnelState reliableState;
@@ -174,12 +175,12 @@ state_run_t multitransport_server_request(rdpMultitransport* multi, UINT16 reqPr
 {
 	WINPR_ASSERT(multi);
 
-	/* TODO: move this static variable to the listener */
-	static UINT32 reqId = 0;
+	/* TODO: move this static variable to the listener. Every peer has a thread of its own. */
+	static LONG reqId = 0;
 
 	if (reqProto == INITIATE_REQUEST_PROTOCOL_UDPFECR)
 	{
-		multi->reliableReqId = reqId++;
+		multi->reliableReqId = (UINT32)InterlockedIncrement(&reqId);
 		if (winpr_RAND(multi->reliableCookie, sizeof(multi->reliableCookie)) < 0)
 			return STATE_RUN_FAILED;
 
@@ -290,6 +291,11 @@ static void multitransport_tunnel_event(void* custom, rdpEmt* emt, RDPEMT_EVENT 
 	WINPR_ASSERT(multi);
 	WINPR_UNUSED(emt);
 
+	if ((event == RDPEMT_EVENT_WRITABLE) || (event == RDPEMT_EVENT_FAILED))
+		(void)SetEvent(multi->writable);
+	if (event == RDPEMT_EVENT_WRITABLE)
+		return;
+
 	mt_event* ev = calloc(1, sizeof(mt_event));
 	if (!ev)
 		goto fail;
@@ -302,6 +308,7 @@ static void multitransport_tunnel_event(void* custom, rdpEmt* emt, RDPEMT_EVENT 
 		case RDPEMT_EVENT_FAILED:
 			ev->type = MT_EVENT_FAILED;
 			break;
+		case RDPEMT_EVENT_WRITABLE: /* handled above */
 		case RDPEMT_EVENT_AUTODETECT_REQUEST:
 		case RDPEMT_EVENT_DATA:
 		default:
@@ -330,8 +337,7 @@ static void multitransport_tunnel_event(void* custom, rdpEmt* emt, RDPEMT_EVENT 
 fail:
 	/* A lost event leaves the tunnel in an unknown state, the main loop ends the connection. */
 	mt_event_free(ev);
-	/* compare-exchange: WinPR's InterlockedExchange reads the old value non-atomically */
-	if (InterlockedCompareExchange(&multi->tunnelEventLost, 1, 0) == 0)
+	if (InterlockedExchange(&multi->tunnelEventLost, 1) == 0)
 		WLog_ERR(TAG, "out of memory, a UDP tunnel event was lost");
 	(void)SetEvent(multi->event);
 }
@@ -515,8 +521,9 @@ static BOOL multitransport_deliver_data(rdpMultitransport* multi, mt_event* ev)
 
 	/* [MS-RDPBCGR] 3.2.5.17: a bandwidth measurement counts the data after the tunnel header */
 	rdpAutoDetect* autodetect = multi->rdp->autodetect;
-	if (autodetect && autodetect->bandwidthMeasureStarted)
-		autodetect->bandwidthMeasureByteCount += WINPR_ASSERTING_INT_CAST(UINT32, ev->length);
+	if (autodetect)
+		autodetect_count_received(autodetect, RDP_TRANSPORT_UDP_R,
+		                          WINPR_ASSERTING_INT_CAST(UINT32, ev->length));
 
 	if (!multi->callbacks.TunnelDataReceived || !ev->s)
 	{
@@ -658,8 +665,8 @@ BOOL multitransport_check(rdpMultitransport* multi)
 	{
 		const UINT32 direct = rdpemt_take_direct_bytes(multi->reliable);
 		rdpAutoDetect* autodetect = multi->rdp->autodetect;
-		if (autodetect && autodetect->bandwidthMeasureStarted)
-			autodetect->bandwidthMeasureByteCount += direct;
+		if (autodetect)
+			autodetect_count_received(autodetect, RDP_TRANSPORT_UDP_R, direct);
 	}
 #endif
 
@@ -748,14 +755,15 @@ static state_run_t multitransport_server_handle_response(rdpMultitransport* mult
 		WLog_WARN(TAG, "ignoring multi-transport response in state %s, expected %s",
 		          rdp_get_state_string(rdp),
 		          rdp_state_string(CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_RESPONSE));
-		return STATE_RUN_FAILED;
+		return STATE_RUN_SUCCESS;
 	}
 
 	if (reqId != multi->reliableReqId)
 	{
-		WLog_WARN(
-		    TAG, "multi-transport response for request %" PRIu32 ", expected %" PRIu32 ", ignoring",
-		    reqId, multi->reliableReqId);
+		WLog_WARN(TAG,
+		          "multi-transport response for request %" PRIu32 ", expected %" PRIu32
+		          ", continuing",
+		          reqId, multi->reliableReqId);
 	}
 
 	if (!rdp_server_transition_to_state(rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
@@ -783,8 +791,9 @@ rdpMultitransport* multitransport_new(rdpRdp* rdp, WINPR_ATTR_UNUSED UINT16 prot
 
 	multi->rdp = rdp;
 	multi->event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	multi->writable = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	multi->events = Queue_New(TRUE, -1, -1);
-	if (!multi->event || !multi->events)
+	if (!multi->event || !multi->writable || !multi->events)
 		goto fail;
 	{
 		wObject* obj = Queue_Object(multi->events);
@@ -818,6 +827,8 @@ void multitransport_free(rdpMultitransport* multitransport)
 	Queue_Free(multitransport->events);
 	if (multitransport->event)
 		(void)CloseHandle(multitransport->event);
+	if (multitransport->writable)
+		(void)CloseHandle(multitransport->writable);
 	DeleteCriticalSection(&multitransport->lock);
 	free(multitransport);
 }
@@ -874,10 +885,28 @@ BOOL freerdp_multitransport_send_dvc(rdpContext* context, UINT32 tunnelType, con
 	if (!multi || (tunnelType != TUNNELTYPE_UDPFECR))
 		return FALSE;
 
-	BOOL rc = FALSE;
-	EnterCriticalSection(&multi->lock);
-	if (multi->reliable && (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY))
-		rc = rdpemt_send_data(multi->reliable, data, length);
-	LeaveCriticalSection(&multi->lock);
-	return rc;
+	/* A channel that produces data faster than the network takes it waits here, as it would for the
+	 * socket of the main connection. The tunnel ends the wait at the latest when it fails, which
+	 * takes it 16 seconds without a sign of life from the server. */
+	while (TRUE)
+	{
+		BOOL rc = FALSE;
+		BOOL blocked = FALSE;
+		EnterCriticalSection(&multi->lock);
+		if (multi->reliable && (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY))
+		{
+			/* reset first: the event for what is found out next must not get lost */
+			(void)ResetEvent(multi->writable);
+			blocked = rdpemt_send_blocked(multi->reliable);
+			if (!blocked)
+				rc = rdpemt_send_data(multi->reliable, data, length);
+		}
+		LeaveCriticalSection(&multi->lock);
+		if (!blocked)
+			return rc;
+		if (freerdp_shall_disconnect_context(context))
+			return FALSE;
+		/* not for long: another sender that waits may have reset the event meanwhile */
+		(void)WaitForSingleObject(multi->writable, 100);
+	}
 }

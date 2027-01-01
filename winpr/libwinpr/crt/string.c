@@ -409,10 +409,14 @@ size_t _wcsnlen(const WCHAR* str, size_t max)
 {
 	WINPR_ASSERT(str);
 
+	/* strings in protocol data need not be aligned */
+	const void* data = str;
+	const BYTE* bytes = data;
+
 	size_t x = 0;
 	for (; x < max; x++)
 	{
-		if (str[x] == 0)
+		if ((bytes[2 * x] == 0) && (bytes[2 * x + 1] == 0))
 			return x;
 	}
 

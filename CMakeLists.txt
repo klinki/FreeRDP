@@ -86,13 +86,14 @@ endif()
 
 include(WarnExperimental)
 include(WarnUnmaintained)
+# before CompilerFlags, which picks options by compiler
+include(CompilerDetect)
 include(CompilerFlags)
 include(CheckIncludeFiles)
 include(CheckLibraryExists)
 include(CheckSymbolExists)
 include(CheckStructHasMember)
 include(TestBigEndian)
-include(CompilerDetect)
 
 include(FindFeature)
 include(ShowCMakeVars)

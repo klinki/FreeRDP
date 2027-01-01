@@ -52,6 +52,11 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL state_run_t autodetect_recv_response_packet(rdpAutoDetect* autodetect,
                                                           RDP_TRANSPORT_TYPE transport, wStream* s);
 
+/** Counts data that arrived on \b transport into the bandwidth measurement that runs there, if one
+ * does. Main loop thread. */
+FREERDP_LOCAL void autodetect_count_received(rdpAutoDetect* autodetect,
+                                             RDP_TRANSPORT_TYPE transport, UINT32 bytes);
+
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL FREERDP_AUTODETECT_STATE autodetect_get_state(rdpAutoDetect* autodetect);
 

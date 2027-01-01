@@ -347,20 +347,52 @@ static BOOL autodetect_send_bandwidth_measure_stop(rdpAutoDetect* autodetect,
 	                                    sec_flags | SEC_AUTODETECT_REQ);
 }
 
-/* [MS-RDPBCGR] 2.2.14.2.2 Bandwidth Measure Results (RDP_BW_RESULTS), 14 bytes */
-static void autodetect_write_bandwidth_measure_results(const rdpAutoDetect* autodetect, wStream* s,
-                                                       UINT16 responseType, UINT16 sequenceNumber,
-                                                       UINT32 timeDelta)
+/* The bandwidth measurement of one transport. There is no lossy tunnel. */
+typedef struct
+{
+	UINT64* startTime;
+	UINT32* byteCount;
+	BOOL* started;
+} bandwidth_measurement;
+
+WINPR_ATTR_NODISCARD
+static bandwidth_measurement autodetect_measurement(rdpAutoDetect* autodetect,
+                                                    RDP_TRANSPORT_TYPE transport)
 {
 	WINPR_ASSERT(autodetect);
+	bandwidth_measurement m = { .startTime = &autodetect->bandwidthMeasureStartTime,
+		                        .byteCount = &autodetect->bandwidthMeasureByteCount,
+		                        .started = &autodetect->bandwidthMeasureStarted };
+	if (transport != RDP_TRANSPORT_TCP)
+	{
+		m.startTime = &autodetect->tunnelBandwidthMeasureStartTime;
+		m.byteCount = &autodetect->tunnelBandwidthMeasureByteCount;
+		m.started = &autodetect->tunnelBandwidthMeasureStarted;
+	}
+	return m;
+}
+
+void autodetect_count_received(rdpAutoDetect* autodetect, RDP_TRANSPORT_TYPE transport,
+                               UINT32 bytes)
+{
+	const bandwidth_measurement m = autodetect_measurement(autodetect, transport);
+	if (*m.started)
+		*m.byteCount += bytes;
+}
+
+/* [MS-RDPBCGR] 2.2.14.2.2 Bandwidth Measure Results (RDP_BW_RESULTS), 14 bytes */
+static void autodetect_write_bandwidth_measure_results(wStream* s, UINT16 responseType,
+                                                       UINT16 sequenceNumber, UINT32 timeDelta,
+                                                       UINT32 byteCount)
+{
 	WINPR_ASSERT(s);
 
-	Stream_Write_UINT8(s, 0x0E);                                   /* headerLength (1 byte) */
-	Stream_Write_UINT8(s, TYPE_ID_AUTODETECT_RESPONSE);            /* headerTypeId (1 byte) */
-	Stream_Write_UINT16(s, sequenceNumber);                        /* sequenceNumber (2 bytes) */
-	Stream_Write_UINT16(s, responseType);                          /* responseType (2 bytes) */
-	Stream_Write_UINT32(s, timeDelta);                             /* timeDelta (4 bytes) */
-	Stream_Write_UINT32(s, autodetect->bandwidthMeasureByteCount); /* byteCount (4 bytes) */
+	Stream_Write_UINT8(s, 0x0E);                        /* headerLength (1 byte) */
+	Stream_Write_UINT8(s, TYPE_ID_AUTODETECT_RESPONSE); /* headerTypeId (1 byte) */
+	Stream_Write_UINT16(s, sequenceNumber);             /* sequenceNumber (2 bytes) */
+	Stream_Write_UINT16(s, responseType);               /* responseType (2 bytes) */
+	Stream_Write_UINT32(s, timeDelta);                  /* timeDelta (4 bytes) */
+	Stream_Write_UINT32(s, byteCount);                  /* byteCount (4 bytes) */
 }
 
 static BOOL autodetect_send_bandwidth_measure_results(rdpAutoDetect* autodetect,
@@ -374,29 +406,32 @@ static BOOL autodetect_send_bandwidth_measure_results(rdpAutoDetect* autodetect,
 	WINPR_ASSERT(autodetect);
 	WINPR_ASSERT(autodetect->context);
 
+	const bandwidth_measurement m = autodetect_measurement(autodetect, transport);
+	const UINT64 startTime = *m.startTime;
+	const UINT32 byteCount = *m.byteCount;
+
 	/* Compute the total time */
-	if (autodetect->bandwidthMeasureStartTime > timeDelta)
+	if (startTime > timeDelta)
 	{
 		WLog_Print(autodetect->log, WLOG_WARN,
 		           "Invalid bandwidthMeasureStartTime %" PRIu64 " > current %" PRIu64
 		           ", trimming to 0",
-		           autodetect->bandwidthMeasureStartTime, timeDelta);
+		           startTime, timeDelta);
 		timeDelta = 0;
 	}
 	else
-		timeDelta -= autodetect->bandwidthMeasureStartTime;
+		timeDelta -= startTime;
 
 	const UINT32 delta = (UINT32)MIN(timeDelta, UINT32_MAX);
 	WLog_Print(autodetect->log, WLOG_TRACE,
 	           "sending Bandwidth Measure Results PDU -> timeDelta=%" PRIu32 ", byteCount=%" PRIu32
 	           "%s",
-	           delta, autodetect->bandwidthMeasureByteCount,
-	           (transport == RDP_TRANSPORT_UDP_R) ? " in the UDP tunnel" : "");
+	           delta, byteCount, (transport == RDP_TRANSPORT_UDP_R) ? " in the UDP tunnel" : "");
 
 	performance_bandwidth_measurement(autodetect->context, transport != RDP_TRANSPORT_TCP, delta,
-	                                  autodetect->bandwidthMeasureByteCount);
+	                                  byteCount);
 	IFCALLRET(autodetect->ClientBandwidthMeasureResult, success, autodetect, transport,
-	          responseType, sequenceNumber, delta, autodetect->bandwidthMeasureByteCount);
+	          responseType, sequenceNumber, delta, byteCount);
 	if (!success)
 	{
 		WLog_Print(autodetect->log, WLOG_ERROR, "ClientBandwidthMeasureResult failed");
@@ -410,8 +445,8 @@ static BOOL autodetect_send_bandwidth_measure_results(rdpAutoDetect* autodetect,
 		BYTE buffer[0x0E] = WINPR_C_ARRAY_INIT;
 		wStream sbuffer = WINPR_C_ARRAY_INIT;
 		wStream* s = Stream_StaticInit(&sbuffer, buffer, sizeof(buffer));
-		autodetect_write_bandwidth_measure_results(autodetect, s, responseType, sequenceNumber,
-		                                           delta);
+		autodetect_write_bandwidth_measure_results(s, responseType, sequenceNumber, delta,
+		                                           byteCount);
 		return multitransport_send_autodetect_response(autodetect->context->rdp->multitransport,
 		                                               buffer, sizeof(buffer));
 	}
@@ -419,7 +454,7 @@ static BOOL autodetect_send_bandwidth_measure_results(rdpAutoDetect* autodetect,
 	wStream* s = rdp_message_channel_pdu_init(autodetect->context->rdp, &sec_flags);
 	if (!s)
 		return FALSE;
-	autodetect_write_bandwidth_measure_results(autodetect, s, responseType, sequenceNumber, delta);
+	autodetect_write_bandwidth_measure_results(s, responseType, sequenceNumber, delta, byteCount);
 	return rdp_send_message_channel_pdu(autodetect->context->rdp, s,
 	                                    sec_flags | SEC_AUTODETECT_RSP);
 }
@@ -583,8 +618,9 @@ static BOOL autodetect_recv_bandwidth_measure_start(rdpAutoDetect* autodetect,
 	WLog_Print(autodetect->log, WLOG_TRACE,
 	           "received Bandwidth Measure Start PDU - time=%" PRIu64 "", GetTickCount64());
 	/* Initialize bandwidth measurement parameters */
-	autodetect->bandwidthMeasureStartTime = GetTickCount64();
-	autodetect->bandwidthMeasureByteCount = 0;
+	const bandwidth_measurement m = autodetect_measurement(autodetect, transport);
+	*m.startTime = GetTickCount64();
+	*m.byteCount = 0;
 
 	/* [MS-RDPBCGR] 3.2.5.17: an auto-reconnect can answer the connect-time measurement with
 	 * the bandwidth and RTT the server reported before, which ends the measurement
@@ -601,7 +637,7 @@ static BOOL autodetect_recv_bandwidth_measure_start(rdpAutoDetect* autodetect,
 	/* Continuous Auto-Detection: mark the start of the measurement */
 	if (autodetectReqPdu->requestType == RDP_BW_START_REQUEST_TYPE_CONTINUOUS)
 	{
-		autodetect->bandwidthMeasureStarted = TRUE;
+		*m.started = TRUE;
 	}
 
 	return TRUE;
@@ -640,8 +676,9 @@ autodetect_recv_bandwidth_measure_payload(rdpAutoDetect* autodetect,
 	/* Add the message to the bandwidth measurement parameters: Windows counts the whole
 	 * Bandwidth Measure Payload message, header included (mstsc reports 4000 bytes for a
 	 * 3992 byte payload), and ends the connect-time detection with a 5 s delay otherwise */
-	autodetect->bandwidthMeasureByteCount += autodetectReqPdu->headerLength;
-	autodetect->bandwidthMeasureByteCount += payloadLength;
+	const bandwidth_measurement m = autodetect_measurement(autodetect, transport);
+	*m.byteCount += autodetectReqPdu->headerLength;
+	*m.byteCount += payloadLength;
 	return TRUE;
 }
 
@@ -692,16 +729,17 @@ static BOOL autodetect_recv_bandwidth_measure_stop(rdpAutoDetect* autodetect,
 	           "received Bandwidth Measure Stop PDU -> payloadLength=%" PRIu16 "", payloadLength);
 	/* Add the payload to the bandwidth measurement parameters, with its header as for a
 	 * Bandwidth Measure Payload message (see autodetect_recv_bandwidth_measure_payload) */
+	const bandwidth_measurement m = autodetect_measurement(autodetect, transport);
 	if (payloadLength > 0)
 	{
-		autodetect->bandwidthMeasureByteCount += autodetectReqPdu->headerLength;
-		autodetect->bandwidthMeasureByteCount += payloadLength;
+		*m.byteCount += autodetectReqPdu->headerLength;
+		*m.byteCount += payloadLength;
 	}
 
 	/* Continuous Auto-Detection: mark the stop of the measurement */
 	if (autodetectReqPdu->requestType == RDP_BW_STOP_REQUEST_TYPE_CONTINUOUS)
 	{
-		autodetect->bandwidthMeasureStarted = FALSE;
+		*m.started = FALSE;
 	}
 
 	/* Send a response the server */

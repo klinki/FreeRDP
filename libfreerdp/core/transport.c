@@ -2203,6 +2203,10 @@ static long transport_layer_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
 
 		case BIO_CTRL_PUSH:
 		case BIO_CTRL_POP:
+#if defined(BIO_CTRL_GET_KTLS_SEND) && defined(BIO_CTRL_GET_KTLS_RECV)
+		case BIO_CTRL_GET_KTLS_SEND: /* there is no kernel TLS here, OpenSSL asks all the time */
+		case BIO_CTRL_GET_KTLS_RECV:
+#endif
 			status = 0;
 			break;
 

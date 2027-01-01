@@ -98,8 +98,29 @@ typedef enum WINPR_C23_ENUM_TYPE(uint8_t)
 #define RDPUDP_RECEIVE_SLOTS 32768
 #define RDPUDP_RECEIVE_REACH 32767
 
-/* Datagrams of ours that may be unacknowledged at once. */
+/* Datagrams of ours that may be unacknowledged at once, the most the congestion window grows to. */
 #define RDPUDP_MAX_IN_FLIGHT 64
+
+/* The congestion window in datagrams, NewReno ([MS-RDPEUDP] 3.1.1.8, RFC 5681 and RFC 6582): what
+ * a connection starts with (RFC 6928), and the least a loss leaves of it.
+ * [MS-RDPEUDP2] leaves the choice to the sender. There a loss the acknowledgements tell about does
+ * not close the window below the initial one: what a path takes from every new connection does not
+ * congest it, and with a window of a few datagrams on a lossy line hardly any loss would be
+ * overtaken by three others, so nearly every one would wait for the retransmit timer. */
+#define RDPUDP_INITIAL_CWND 10
+#define RDPUDP_MIN_CWND 2
+#define RDPUDP2_MIN_CWND RDPUDP_INITIAL_CWND
+
+/* [MS-RDPEUDP] 3.1.1.4.1: a datagram is lost once this many later ones are acknowledged. */
+#define RDPUDP_LOSS_THRESHOLD 3
+
+/* Chunks that may wait for the congestion window before rdpudp_send_blocked() tells the sender to
+ * hold back. About 150 KB, more would only add delay. */
+#define RDPUDP_SEND_QUEUE_LIMIT 128
+
+/* Datagrams read in one round. A sender that never pauses must not keep the timers, and whoever
+ * waits for the lock around rdpudp_check, from their turn. */
+#define RDPUDP_MAX_RECEIVE_ROUND 1024
 
 /* [MS-RDPEUDP2] LogWindowSize. Windows always advertises the largest window (2^15 * MTU), a
  * smaller value throttles the server's sender for no benefit. */
@@ -132,13 +153,19 @@ typedef enum WINPR_C23_ENUM_TYPE(uint8_t)
 
 /* SYN and SYN+ACK are padded to the MTU ([MS-RDPEUDP] 3.1.5.1.1), so a line that drops large
  * datagrams drops them first: with 4 attempts the tunnel was not set up on a line losing 43% of
- * them. Ten, a second apart, stay well inside the setup time of the tunnel
- * (RDPEMT_SETUP_TIMEOUT_MS). */
+ * them. 3.1.5.4.1 allows five retransmissions, six attempts, which a second apart stay well inside
+ * the setup time of the tunnel (RDPEMT_SETUP_TIMEOUT_MS). The later half uses the smallest MTU the
+ * protocol knows, for a path that does not take the largest. */
 #define RDPUDP_SYN_TIMEOUT_MS 1000
-#define RDPUDP_SYN_ATTEMPTS 3
+#define RDPUDP_SYN_ATTEMPTS 6
+#define RDPUDP_SYN_LARGE_ATTEMPTS 3
+
+/* A closed port answers every SYN with an ICMP error. The second one ends the setup: one alone may
+ * come from something on the path that was not ready yet. */
+#define RDPUDP_SYN_REFUSALS 2
 
 /* [MS-RDPEUDP] 3.1.6.1: the retransmit timeout is twice the round trip, at least the version's
- * minimum, and doubles with every resend of the same datagram. Windows lets it grow to 120
+ * minimum, and doubles every time it passes without an answer. Windows lets it grow to 120
  * seconds (note <8>). Below the round trip, every datagram is resent before its acknowledgement
  * can arrive. */
 #define RDPUDP_MAX_RTO_MS 120000
@@ -155,6 +182,14 @@ typedef enum WINPR_C23_ENUM_TYPE(uint8_t)
 #define RDPUDP2_MAX_RETRANSMITS 10
 #define RDPUDP2_KEEPALIVE_MS 4000
 #define RDPUDP2_PEER_TIMEOUT_MS 16000
+
+/* RDP-UDP2 leaves the backoff to the sender too. The peer is gone after 16 seconds anyway, so
+ * there is nothing to gain from waiting longer than this for a path that was down to come back. */
+#define RDPUDP2_MAX_RTO_MS 2000
+
+/* The longest an acknowledgement waits, whatever the peer's DelayAckInfo allows. [MS-RDPEUDP]
+ * 3.1.6.3 has the same limit for versions 1 and 2. */
+#define RDPUDP2_MAX_ACK_DELAY_MS 200
 
 /* Silence after which the peer may have moved more than half the sequence space on, see
  * v3_resync_base. Two keepalive intervals, an idle tunnel never gets there. */
@@ -174,10 +209,11 @@ typedef struct
 	UINT16 channelSeq;
 	BYTE* payload;
 	size_t length;
-	UINT64 sent;
-	UINT64 due;
-	UINT32 rto;
+	UINT64 sent;   /* the latest transmission, in ms */
+	UINT64 order;  /* its place among all transmissions of data */
+	UINT32 passed; /* transmissions after it that are acknowledged */
 	UINT32 retransmits;
+	BOOL lost;         /* given up on the path, waits to be sent again */
 	BOOL lossReported; /* performance monitoring: the peer reported this transmission missing */
 } rdpudp_pending;
 
@@ -198,8 +234,8 @@ typedef struct
 struct rdp_udp
 {
 	wLog* log;
-	rdpContext* context;   /* performance monitoring only, may be NULL */
-	BOOL perfConnected;    /* reported to performance monitoring as connected */
+	rdpContext* context; /* performance monitoring only, may be NULL */
+	BOOL perfConnected;  /* reported to performance monitoring as connected */
 	SOCKET sockfd;
 	RDPUDP_STATE state;
 	UINT16 version;
@@ -211,20 +247,32 @@ struct rdp_udp
 
 	UINT16 mtu;
 	UINT32 synAttempts;
+	UINT32 synRefusals; /* ICMP errors in answer to a SYN */
+	UINT16 synMtu;      /* the size of the latest SYN */
 	UINT64 synSent;
 	UINT64 lastSent;
 	UINT64 lastReceived;
-	UINT32 srtt;
+	UINT32 srtt;      /* the smoothed round trip in ms, 0 before the first measurement */
+	UINT32 latestRtt; /* the last measurement */
 
 	/* sending side */
 	rdpudp_pending pending[RDPUDP_MAX_IN_FLIGHT];
-	size_t inFlight;
+	size_t inFlight;    /* pending datagrams that are on the path, not the lost ones */
+	UINT64 transmitted; /* the order of the latest transmission of data */
+	UINT32 backoff;     /* how often the retransmit timeout doubled */
+	UINT32 cwnd;        /* congestion window in datagrams */
+	UINT32 cwndAcked;   /* acknowledged since it last grew, in congestion avoidance */
+	UINT32 ssthresh;
+	UINT64 recover; /* what was sent up to here belongs to a loss already reacted to */
+	UINT64 reduced; /* when the congestion window last shrank, in ms */
 	UINT32 peerWindow;
 	wQueue* sendQueue;
 	UINT32 initialSequence;
 	UINT32 nextSource;
 	UINT32 nextCoded;
-	BOOL cwrPending;
+	BOOL cwrPending; /* the next source packet carries CWR */
+	BOOL cwrSent;
+	UINT32 cwrSeq; /* the newest source packet when one did, valid with cwrSent */
 	UINT32 announcedAoA;
 	BOOL aoaAnnounced;
 	UINT16 nextChannelSeq;
@@ -242,6 +290,9 @@ struct rdp_udp
 	UINT32 recvNext;
 	UINT32 recvHighest;
 	UINT32 ackVectorStart;
+	BOOL lossSeen;       /* our acknowledgements carry CN until the peer's CWR */
+	BOOL lossSeenBefore; /* lossSeenUpTo is valid */
+	UINT32 lossSeenUpTo; /* holes up to here are what the latest CN was about */
 
 	/* receiving, version 3 */
 	BOOL v3BaseKnown;
@@ -343,14 +394,54 @@ static UINT32 rto_floor(const rdpUdp* udp)
 	return (udp->version == RDPUDP_PROTOCOL_VERSION_1) ? 500 : 300;
 }
 
+/* The retransmit timeout before any backoff. */
 WINPR_ATTR_NODISCARD
 static UINT32 rto_initial(const rdpUdp* udp)
 {
 	WINPR_ASSERT(udp);
 	const UINT32 floor = rto_floor(udp);
-	const UINT64 rtt2 = (UINT64)udp->srtt * 2ull;
+	/* the smoothed value takes many samples to follow a round trip that grew, and until then every
+	 * datagram would be resent needlessly */
+	const UINT32 rtt = (udp->latestRtt > udp->srtt) ? udp->latestRtt : udp->srtt;
+	const UINT64 rtt2 = (UINT64)rtt * 2ull;
 	const UINT64 rto = (rtt2 > floor) ? rtt2 : floor;
 	return (rto > RDPUDP_MAX_RTO_MS) ? RDPUDP_MAX_RTO_MS : WINPR_ASSERTING_INT_CAST(UINT32, rto);
+}
+
+/* The retransmit timeout of the connection, like the one of TCP (RFC 6298): it doubles when it
+ * passes, and stays doubled until a round trip was measured. */
+WINPR_ATTR_NODISCARD
+static UINT32 rto_current(const rdpUdp* udp)
+{
+	WINPR_ASSERT(udp);
+	UINT64 max = RDPUDP_MAX_RTO_MS;
+	if (udp->version == RDPUDP_PROTOCOL_VERSION_3)
+	{
+		/* the smoothed round trip only, one late acknowledgement must not lift the limit */
+		const UINT64 rtt2 = (UINT64)udp->srtt * 2ull;
+		max = (rtt2 > RDPUDP2_MAX_RTO_MS) ? rtt2 : RDPUDP2_MAX_RTO_MS;
+	}
+	const UINT64 rto = (UINT64)rto_initial(udp) << ((udp->backoff > 16) ? 16 : udp->backoff);
+	return (rto > max) ? max : WINPR_ASSERTING_INT_CAST(UINT32, rto);
+}
+
+/* When the oldest datagram on the path has to be acknowledged. FALSE when there is none. */
+WINPR_ATTR_NODISCARD
+static BOOL retransmit_due(const rdpUdp* udp, UINT64* due)
+{
+	WINPR_ASSERT(udp);
+	WINPR_ASSERT(due);
+	const rdpudp_pending* oldest = nullptr;
+	for (size_t x = 0; x < RDPUDP_MAX_IN_FLIGHT; x++)
+	{
+		const rdpudp_pending* p = &udp->pending[x];
+		if (p->used && !p->lost && (!oldest || (p->sent < oldest->sent)))
+			oldest = p;
+	}
+	if (!oldest)
+		return FALSE;
+	*due = oldest->sent + rto_current(udp);
+	return TRUE;
 }
 
 static void chunk_free(void* obj)
@@ -385,23 +476,6 @@ static void perf_connected(rdpUdp* udp, BOOL connected)
 		return;
 	udp->perfConnected = connected;
 	performance_udp_connected(udp->context, connected);
-}
-
-/* A negative acknowledgement is an observation, not proof of permanent loss: count it once per
- * transmission, however many ACK vectors repeat it. */
-static void perf_note_loss(rdpUdp* udp, UINT32 seq)
-{
-	WINPR_ASSERT(udp);
-	for (size_t x = 0; x < RDPUDP_MAX_IN_FLIGHT; x++)
-	{
-		rdpudp_pending* p = &udp->pending[x];
-		if (p->used && (p->seq == seq) && !p->lossReported)
-		{
-			p->lossReported = TRUE;
-			performance_udp_stats(udp->context, 0, 0, 0, 1);
-			return;
-		}
-	}
 }
 
 static void rdpudp_fail(rdpUdp* udp, const char* why)
@@ -445,6 +519,22 @@ static BOOL rdpudp_socket_error_is_transient(int error)
 	}
 }
 
+/* While the connection is set up, nothing has been heard from the port yet and an ICMP error is
+ * the answer to our SYN: nothing listens there. Later it is one of the conditions above. */
+WINPR_ATTR_NODISCARD
+static BOOL rdpudp_note_refusal(rdpUdp* udp, int error)
+{
+	WINPR_ASSERT(udp);
+	if (udp->state != RDPUDP_STATE_SYN_SENT)
+		return TRUE;
+	if ((error != WSAECONNREFUSED) && (error != WSAECONNRESET))
+		return TRUE;
+	if (++udp->synRefusals < RDPUDP_SYN_REFUSALS)
+		return TRUE;
+	rdpudp_fail(udp, "nothing listens on the UDP port of the server");
+	return FALSE;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL rdpudp_send_raw(rdpUdp* udp, const BYTE* data, size_t length)
 {
@@ -461,7 +551,7 @@ static BOOL rdpudp_send_raw(rdpUdp* udp, const BYTE* data, size_t length)
 			return FALSE;
 		}
 		WLog_Print(udp->log, WLOG_DEBUG, "send failed with %d, the datagram counts as lost", error);
-		return TRUE;
+		return rdpudp_note_refusal(udp, error);
 	}
 	performance_account(udp->context, TRUE, TRUE, WINPR_ASSERTING_INT_CAST(size_t, rc));
 	performance_udp_stats(udp->context, 1, 0, 0, 0);
@@ -780,6 +870,14 @@ static UINT32 sender_base(const rdpUdp* udp)
 	return base;
 }
 
+/* [MS-RDPEUDP2] 2.2.1.2.3, how long the peer may hold back its acknowledgements */
+static void v3_write_delay_ack_info(wStream* s)
+{
+	WINPR_ASSERT(s);
+	Stream_Write_UINT8(s, 1);   /* MaxDelayedAcks */
+	Stream_Write_UINT16(s, 20); /* DelayedAckTimeoutInMs */
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL v3_send_data(rdpUdp* udp, const rdpudp_pending* p)
 {
@@ -821,9 +919,7 @@ static BOOL v3_send_data(rdpUdp* udp, const rdpudp_pending* p)
 		udp->v3AckedGap = FALSE;
 	}
 
-	Stream_Write_UINT8(s, 1);   /* MaxDelayedAcks */
-	Stream_Write_UINT16(s, 20); /* DelayedAckTimeoutInMs */
-
+	v3_write_delay_ack_info(s);
 	if (withAoA)
 	{
 		/* AckOfAcks: the lowest sequence number still awaiting acknowledgement */
@@ -839,6 +935,34 @@ static BOOL v3_send_data(rdpUdp* udp, const rdpudp_pending* p)
 		return FALSE;
 	Stream_Write(s, p->payload, p->length);
 
+	return v3_send_packet(udp, s, RDPUDP2_PACKET_STANDARD);
+}
+
+/* [MS-RDPEUDP2] 3.1.1.3: something has to go out every few seconds, or the peer takes this side for
+ * gone. Normally that is the last ACK again, but there are times without anything to acknowledge:
+ * before the peer's first data packet, and after a silence until its next AckOfAcks says where its
+ * numbers are (v3_resync_base). The peer may have nothing to send then, so waiting for it does not
+ * help. What goes out is a DATA packet's header without the data: it names no number of the peer.
+ */
+WINPR_ATTR_NODISCARD
+static BOOL v3_send_keepalive(rdpUdp* udp)
+{
+	BYTE buffer[64] = WINPR_C_ARRAY_INIT;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+
+	WINPR_ASSERT(udp);
+	if (udp->v3BaseKnown && !udp->v3Resync)
+		return v3_send_ack(udp);
+
+	wStream* s = v3_packet_init(&sbuffer, buffer, sizeof(buffer),
+	                            RDPUDP2_DELAYACKINFO | RDPUDP2_AOA | RDPUDP2_NOACK);
+	if (!s)
+		return FALSE;
+	const UINT16 base = WINPR_ASSERTING_INT_CAST(UINT16, sender_base(udp));
+	v3_write_delay_ack_info(s);
+	Stream_Write_UINT16(s, base); /* AckOfAcksSeqNum */
+	udp->announcedAoA = base;
+	udp->aoaAnnounced = TRUE;
 	return v3_send_packet(udp, s, RDPUDP2_PACKET_STANDARD);
 }
 
@@ -944,8 +1068,13 @@ static BOOL v1_send_packet(rdpUdp* udp, const rdpudp_pending* p)
 		{
 			flags |= RDPUDP_FLAG_CWR;
 			udp->cwrPending = FALSE;
+			udp->cwrSent = TRUE;
+			/* a resend has an old number, what the peer says about newer ones is as old */
+			udp->cwrSeq = seq32_diff(udp->nextSource, 1);
 		}
 	}
+	if (udp->lossSeen)
+		flags |= RDPUDP_FLAG_CN;
 
 	wStream* s = Stream_StaticInit(&sbuffer, buffer, sizeof(buffer));
 	if (!s)
@@ -1054,15 +1183,173 @@ static BOOL rdpudp_transmit(rdpUdp* udp, const rdpudp_pending* p)
 /* Sending                                                                                    */
 /* ------------------------------------------------------------------------------------------ */
 
+/* [MS-RDPEUDP] 3.1.1.7: versions 1 and 2 send no source packet past the window the peer advertised,
+ * counted from the oldest one it has not acknowledged. A window of 0 stops the sender, the peer
+ * opens it again with any later datagram, at the latest a keepalive. */
 WINPR_ATTR_NODISCARD
-static size_t window_limit(const rdpUdp* udp)
+static BOOL peer_window_open(const rdpUdp* udp)
 {
 	WINPR_ASSERT(udp);
-	size_t limit = RDPUDP_MAX_IN_FLIGHT;
-	if ((udp->version != RDPUDP_PROTOCOL_VERSION_3) && (udp->peerWindow > 0) &&
-	    (udp->peerWindow < limit))
-		limit = udp->peerWindow;
-	return limit;
+	if (udp->version == RDPUDP_PROTOCOL_VERSION_3)
+		return TRUE;
+	return seq32_diff(udp->nextSource, sender_base(udp)) < udp->peerWindow;
+}
+
+/* A loss: the window halves, or closes down to one datagram when nothing came back for a whole
+ * retransmit timeout. What is on the path at this point does not shrink it again. */
+static void congestion_event(rdpUdp* udp, BOOL timeout)
+{
+	WINPR_ASSERT(udp);
+	const UINT32 half = udp->cwnd / 2;
+	const UINT32 min =
+	    (udp->version == RDPUDP_PROTOCOL_VERSION_3) ? RDPUDP2_MIN_CWND : RDPUDP_MIN_CWND;
+	/* cwnd is 1 after a timeout already, the threshold of the first one stays */
+	if (!timeout || (udp->cwnd > 1))
+		udp->ssthresh = (half > min) ? half : min;
+	if (timeout)
+		udp->cwnd = 1;
+	else if (udp->cwnd > udp->ssthresh)
+		udp->cwnd = udp->ssthresh;
+	udp->cwndAcked = 0;
+	udp->recover = udp->transmitted;
+	udp->reduced = now_ms();
+}
+
+/* One datagram was acknowledged: slow start up to the threshold, then one more per window. */
+static void congestion_grow(rdpUdp* udp)
+{
+	WINPR_ASSERT(udp);
+	if (udp->cwnd >= RDPUDP_MAX_IN_FLIGHT)
+		return;
+	if (udp->cwnd < udp->ssthresh)
+	{
+		udp->cwnd++;
+		return;
+	}
+	if (++udp->cwndAcked >= udp->cwnd)
+	{
+		udp->cwndAcked = 0;
+		udp->cwnd++;
+	}
+}
+
+/* Puts a datagram on the path, for the first time or again. */
+WINPR_ATTR_NODISCARD
+static BOOL transmit_pending(rdpUdp* udp, rdpudp_pending* p)
+{
+	WINPR_ASSERT(udp);
+	WINPR_ASSERT(p);
+	p->sent = now_ms();
+	p->order = ++udp->transmitted;
+	p->passed = 0;
+	p->lost = FALSE;
+	p->lossReported = FALSE;
+	udp->inFlight++;
+	return rdpudp_transmit(udp, p);
+}
+
+/* The oldest chunk of the stream that waits to be sent again. */
+WINPR_ATTR_NODISCARD
+static rdpudp_pending* next_lost(rdpUdp* udp)
+{
+	WINPR_ASSERT(udp);
+	const BOOL v3 = udp->version == RDPUDP_PROTOCOL_VERSION_3;
+	rdpudp_pending* oldest = nullptr;
+	for (size_t x = 0; x < RDPUDP_MAX_IN_FLIGHT; x++)
+	{
+		rdpudp_pending* p = &udp->pending[x];
+		if (!p->used || !p->lost)
+			continue;
+		if (!oldest || (v3 ? seq16_after(oldest->channelSeq, p->channelSeq)
+		                   : seq32_after(oldest->seq, p->seq)))
+			oldest = p;
+	}
+	return oldest;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL retransmit(rdpUdp* udp, rdpudp_pending* p)
+{
+	WINPR_ASSERT(udp);
+	WINPR_ASSERT(p);
+	const BOOL v3 = udp->version == RDPUDP_PROTOCOL_VERSION_3;
+	if (p->retransmits >= (v3 ? RDPUDP2_MAX_RETRANSMITS : RDPUDP_MAX_RETRANSMITS))
+	{
+		rdpudp_fail(udp, "a datagram went unacknowledged too many times");
+		return FALSE;
+	}
+	p->retransmits++;
+	performance_udp_stats(udp->context, 0, 0, 1, 0);
+	if (v3)
+	{
+		/* [MS-RDPEUDP2] 3.1.5.1.3: a lost packet is resent under a new data sequence number, the
+		 * channel sequence number stays. The AckOfAcks then moves past the old one, so the peer
+		 * stops waiting for it. */
+		const UINT16 coded = WINPR_ASSERTING_INT_CAST(UINT16, udp->nextCoded);
+		p->seq = coded;
+		udp->nextCoded = seq16_add(coded, 1);
+	}
+	WLog_Print(udp->log, WLOG_TRACE, "retransmitting 0x%08" PRIx32 " (#%" PRIu32 ")", p->seq,
+	           p->retransmits);
+	return transmit_pending(udp, p);
+}
+
+static void mark_lost(rdpUdp* udp, rdpudp_pending* p)
+{
+	WINPR_ASSERT(udp);
+	WINPR_ASSERT(p);
+	WINPR_ASSERT(p->used && !p->lost);
+	WINPR_ASSERT(udp->inFlight > 0);
+	p->lost = TRUE;
+	udp->inFlight--;
+}
+
+/* Runs after the acknowledgements of a datagram. [MS-RDPEUDP] 3.1.1.4.1, [MS-RDPEUDP2] 3.1.1.2.3:
+ * what enough later datagrams overtook is lost, and does not wait for the retransmit timer. The
+ * first one of a loss goes out at once (RFC 6582), the others as the window allows. */
+WINPR_ATTR_NODISCARD
+static BOOL recover_overtaken(rdpUdp* udp)
+{
+	WINPR_ASSERT(udp);
+	BOOL newLoss = FALSE;
+	for (size_t x = 0; x < RDPUDP_MAX_IN_FLIGHT; x++)
+	{
+		rdpudp_pending* p = &udp->pending[x];
+		if (!p->used || p->lost || (p->passed < RDPUDP_LOSS_THRESHOLD))
+			continue;
+		if (p->order > udp->recover)
+			newLoss = TRUE;
+		mark_lost(udp, p);
+	}
+	if (!newLoss)
+		return TRUE;
+	congestion_event(udp, FALSE);
+	udp->cwrPending = TRUE;
+	return retransmit(udp, next_lost(udp));
+}
+
+/* The retransmit timer (RFC 6298): the oldest datagram goes out again at once. Everything else on
+ * the path counts as lost with it and follows as the window opens, unless its acknowledgement still
+ * arrives before that. */
+WINPR_ATTR_NODISCARD
+static BOOL retransmit_timeout(rdpUdp* udp)
+{
+	WINPR_ASSERT(udp);
+	for (size_t x = 0; x < RDPUDP_MAX_IN_FLIGHT; x++)
+	{
+		rdpudp_pending* p = &udp->pending[x];
+		if (p->used && !p->lost)
+			mark_lost(udp, p);
+	}
+	rdpudp_pending* oldest = next_lost(udp);
+	if (!oldest)
+		return TRUE;
+	congestion_event(udp, TRUE);
+	if (udp->backoff < 32)
+		udp->backoff++;
+	/* [MS-RDPEUDP] 3.1.1.8 */
+	udp->cwrPending = TRUE;
+	return retransmit(udp, oldest);
 }
 
 /* Takes ownership of data, also when it fails. */
@@ -1103,24 +1390,25 @@ static BOOL send_chunk_now(rdpUdp* udp, BYTE* data, size_t length)
 		p->seq = udp->nextSource++;
 	}
 
-	const UINT64 now = now_ms();
-	p->sent = now;
-	p->rto = rto_initial(udp);
-	p->due = now + p->rto;
-	p->retransmits = 0;
-	p->lossReported = FALSE;
-	udp->inFlight++;
-
-	return rdpudp_transmit(udp, p);
+	return transmit_pending(udp, p);
 }
 
+/* Sends what the congestion window has room for, lost datagrams before new ones. */
 WINPR_ATTR_NODISCARD
 static BOOL flush_send_queue(rdpUdp* udp)
 {
 	WINPR_ASSERT(udp);
-	while ((udp->state == RDPUDP_STATE_ESTABLISHED) && (udp->inFlight < window_limit(udp)) &&
-	       (Queue_Count(udp->sendQueue) > 0))
+	while ((udp->state == RDPUDP_STATE_ESTABLISHED) && (udp->inFlight < udp->cwnd))
 	{
+		rdpudp_pending* lost = next_lost(udp);
+		if (lost)
+		{
+			if (!retransmit(udp, lost))
+				return FALSE;
+			continue;
+		}
+		if ((Queue_Count(udp->sendQueue) == 0) || !peer_window_open(udp))
+			break;
 		rdpudp_chunk* chunk = Queue_Dequeue(udp->sendQueue);
 		if (!chunk)
 			break;
@@ -1131,6 +1419,12 @@ static BOOL flush_send_queue(rdpUdp* udp)
 			return FALSE;
 	}
 	return TRUE;
+}
+
+BOOL rdpudp_send_blocked(const rdpUdp* udp)
+{
+	WINPR_ASSERT(udp);
+	return Queue_Count(udp->sendQueue) >= RDPUDP_SEND_QUEUE_LIMIT;
 }
 
 BOOL rdpudp_send(rdpUdp* udp, const BYTE* data, size_t length)
@@ -1164,19 +1458,28 @@ BOOL rdpudp_send(rdpUdp* udp, const BYTE* data, size_t length)
 	return flush_send_queue(udp);
 }
 
+static void note_round_trip(rdpUdp* udp, UINT64 since)
+{
+	WINPR_ASSERT(udp);
+	const UINT64 sample64 = now_ms() - since;
+	const UINT32 sample =
+	    (sample64 > UINT32_MAX) ? UINT32_MAX : WINPR_ASSERTING_INT_CAST(UINT32, sample64);
+	udp->latestRtt = sample;
+	udp->srtt = (udp->srtt == 0)
+	                ? sample
+	                : WINPR_ASSERTING_INT_CAST(UINT32, ((UINT64)udp->srtt * 7 + sample) / 8);
+	udp->backoff = 0;
+}
+
 static void sample_rtt(rdpUdp* udp, const rdpudp_pending* p)
 {
 	WINPR_ASSERT(udp);
 	WINPR_ASSERT(p);
-	/* Karn: a retransmitted packet says nothing reliable about the round trip */
-	if (p->retransmits > 0)
+	/* Karn: in versions 1 and 2 a resend has the number of the original, its acknowledgement does
+	 * not say which of them arrived. In version 3 it has a number of its own. */
+	if ((p->retransmits > 0) && (udp->version != RDPUDP_PROTOCOL_VERSION_3))
 		return;
-	const UINT64 sample64 = now_ms() - p->sent;
-	const UINT32 sample =
-	    (sample64 > UINT32_MAX) ? UINT32_MAX : WINPR_ASSERTING_INT_CAST(UINT32, sample64);
-	udp->srtt = (udp->srtt == 0)
-	                ? sample
-	                : WINPR_ASSERTING_INT_CAST(UINT32, ((UINT64)udp->srtt * 7 + sample) / 8);
+	note_round_trip(udp, p->sent);
 }
 
 static void acknowledge(rdpUdp* udp, rdpudp_pending* p)
@@ -1184,25 +1487,82 @@ static void acknowledge(rdpUdp* udp, rdpudp_pending* p)
 	WINPR_ASSERT(udp);
 	WINPR_ASSERT(p);
 	sample_rtt(udp, p);
-	pending_clear(p);
-	if (udp->inFlight > 0)
+	const UINT64 order = p->order;
+	if (!p->lost && (udp->inFlight > 0))
 		udp->inFlight--;
+	pending_clear(p);
+	congestion_grow(udp);
+
+	for (size_t x = 0; x < RDPUDP_MAX_IN_FLIGHT; x++)
+	{
+		rdpudp_pending* other = &udp->pending[x];
+		if (other->used && !other->lost && (other->order < order))
+			other->passed++;
+	}
 }
 
-static void acknowledge_seq(rdpUdp* udp, UINT32 seq)
+/* Applies one run of an ACK vector, count sequence numbers from seq that the peer received or
+ * still misses. Goes through our datagrams rather than the numbers, and only where the run gets to
+ * oldest, the first number that waits for an acknowledgement (sender_base): a vector describes many
+ * more numbers than that. */
+static void acknowledge_run(rdpUdp* udp, UINT32 oldest, UINT32 seq, UINT32 count, BOOL received)
 {
 	WINPR_ASSERT(udp);
+	const BOOL v3 = udp->version == RDPUDP_PROTOCOL_VERSION_3;
+	if (v3)
+	{
+		if (!seq16_after(seq16_add(WINPR_ASSERTING_INT_CAST(UINT16, seq), count),
+		                 WINPR_ASSERTING_INT_CAST(UINT16, oldest)) ||
+		    !seq16_after(WINPR_ASSERTING_INT_CAST(UINT16, udp->nextCoded),
+		                 WINPR_ASSERTING_INT_CAST(UINT16, seq)))
+			return;
+	}
+	else if (!seq32_after(seq32_add(seq, count), oldest) || !seq32_after(udp->nextSource, seq))
+		return;
+
 	for (size_t x = 0; x < RDPUDP_MAX_IN_FLIGHT; x++)
 	{
 		rdpudp_pending* p = &udp->pending[x];
-		if (p->used && (p->seq == seq))
+		if (!p->used)
+			continue;
+		const UINT32 offset = v3 ? seq16_diff(WINPR_ASSERTING_INT_CAST(UINT16, p->seq),
+		                                      WINPR_ASSERTING_INT_CAST(UINT16, seq))
+		                         : seq32_diff(p->seq, seq);
+		if (offset >= count)
+			continue;
+		if (received)
+		{
 			acknowledge(udp, p);
+			continue;
+		}
+		/* A negative acknowledgement is an observation, not proof of permanent loss: count it
+		 * once per transmission, however many ACK vectors repeat it. */
+		if (!p->lossReported)
+		{
+			p->lossReported = TRUE;
+			performance_udp_stats(udp->context, 0, 0, 0, 1);
+		}
 	}
 }
 
 /* ------------------------------------------------------------------------------------------ */
 /* Receiving                                                                                  */
 /* ------------------------------------------------------------------------------------------ */
+
+static void v3_note_silence(rdpUdp* udp, UINT64 now);
+
+/* The peer sent a datagram that makes sense, one that does not is no sign of life. */
+static void peer_heard(rdpUdp* udp)
+{
+	WINPR_ASSERT(udp);
+	const UINT64 now = now_ms();
+	v3_note_silence(udp, now);
+	/* The path was down and is back. What was sent meanwhile is lost, and the timeout it doubled is
+	 * no measure of the path: without the backoff the oldest datagram goes out again right away. */
+	if (now - udp->lastReceived >= 2ull * rto_initial(udp))
+		udp->backoff = 0;
+	udp->lastReceived = now;
+}
 
 WINPR_ATTR_NODISCARD
 static BOOL deliver(rdpUdp* udp, const BYTE* data, size_t length)
@@ -1284,6 +1644,16 @@ static BOOL v1_receive_source(rdpUdp* udp, UINT32 seq, const BYTE* data, size_t 
 	if (!store_slot(udp, seq, data, length))
 		return FALSE;
 
+	/* [MS-RDPEUDP] 3.1.1.4.1 and 3.1.1.8: a hole that three later datagrams passed is a loss. Our
+	 * acknowledgements say so until the peer answers with CWR, once for all the holes there are. */
+	if ((seq != udp->recvNext) && (udp->buffered >= RDPUDP_LOSS_THRESHOLD) &&
+	    (!udp->lossSeenBefore || seq32_after(udp->recvNext, udp->lossSeenUpTo)))
+	{
+		udp->lossSeen = TRUE;
+		udp->lossSeenBefore = TRUE;
+		udp->lossSeenUpTo = udp->recvHighest;
+	}
+
 	while (TRUE)
 	{
 		rdpudp_slot* slot = &udp->slots[udp->recvNext % RDPUDP_RECEIVE_SLOTS];
@@ -1314,24 +1684,32 @@ static void v1_process_ack_vector(rdpUdp* udp, UINT32 snSourceAck, wStream* s, s
 	UINT32 total = 0;
 	for (size_t x = 0; x < count; x++)
 		total += (Stream_Get_UINT8(s) & 0x3Fu) + 1u; /* a run of n datagrams is sent as n - 1 */
-	if ((total == 0) || !Stream_SetPosition(s, start))
+	if (!Stream_SetPosition(s, start))
 		return;
 
+	const UINT32 oldest = sender_base(udp);
 	UINT32 seq = seq32_add(seq32_diff(snSourceAck, total), 1);
 	for (size_t x = 0; x < count; x++)
 	{
 		const BYTE element = Stream_Get_UINT8(s);
 		const BYTE state = WINPR_ASSERTING_INT_CAST(BYTE, element >> 6);
-		const BYTE run = WINPR_ASSERTING_INT_CAST(BYTE, (element & 0x3F) + 1);
-		for (BYTE y = 0; y < run; y++)
-		{
-			if (state == DATAGRAM_RECEIVED)
-				acknowledge_seq(udp, seq);
-			else
-				perf_note_loss(udp, seq);
-			seq++;
-		}
+		const UINT32 run = (element & 0x3Fu) + 1u;
+		acknowledge_run(udp, oldest, seq, run, state == DATAGRAM_RECEIVED);
+		seq = seq32_add(seq, run);
 	}
+}
+
+/* [MS-RDPEUDP] 3.1.1.8: the peer lost a datagram and says so until it gets our CWR. One reaction
+ * per round trip: not while the CWR has yet to go out or to arrive, and not when an ACK vector gave
+ * the same loss away already. The next source packet carries CWR either way. */
+static void v1_process_congestion(rdpUdp* udp, UINT32 snSourceAck)
+{
+	WINPR_ASSERT(udp);
+	if (udp->cwrSent && seq32_after(udp->cwrSeq, snSourceAck))
+		return;
+	if (!udp->cwrPending && ((udp->reduced == 0) || (now_ms() - udp->reduced > udp->srtt)))
+		congestion_event(udp, FALSE);
+	udp->cwrPending = TRUE;
 }
 
 WINPR_ATTR_NODISCARD
@@ -1349,6 +1727,8 @@ static BOOL v1_process_datagram(rdpUdp* udp, const BYTE* data, size_t length)
 	const UINT16 window = Stream_Get_UINT16_BE(s);
 	const UINT16 flags = Stream_Get_UINT16_BE(s);
 
+	peer_heard(udp);
+
 	if (flags & RDPUDP_FLAG_SYN)
 	{
 		/* a repeated SYN+ACK: our acknowledgement of it got lost */
@@ -1358,7 +1738,7 @@ static BOOL v1_process_datagram(rdpUdp* udp, const BYTE* data, size_t length)
 
 	udp->peerWindow = window;
 	if (flags & RDPUDP_FLAG_CN)
-		udp->cwrPending = TRUE;
+		v1_process_congestion(udp, snSourceAck);
 
 	if (flags & RDPUDP_FLAG_ACK)
 	{
@@ -1373,6 +1753,8 @@ static BOOL v1_process_datagram(rdpUdp* udp, const BYTE* data, size_t length)
 			return TRUE;
 		v1_process_ack_vector(udp, snSourceAck, s, size);
 		Stream_Seek(s, padding);
+		if (!recover_overtaken(udp))
+			return FALSE;
 	}
 
 	if (flags & RDPUDP_FLAG_ACK_OF_ACKS)
@@ -1392,6 +1774,10 @@ static BOOL v1_process_datagram(rdpUdp* udp, const BYTE* data, size_t length)
 
 	if (!(flags & RDPUDP_FLAG_DATA))
 		return TRUE;
+
+	/* the peer reacted to our CN */
+	if (flags & RDPUDP_FLAG_CWR)
+		udp->lossSeen = FALSE;
 
 	if (flags & RDPUDP_FLAG_FEC)
 		return TRUE; /* FEC packets are not acknowledged, losses are recovered by resending */
@@ -1491,6 +1877,7 @@ static void v3_process_ack_vector(rdpUdp* udp, UINT16 base, wStream* s, size_t c
 {
 	WINPR_ASSERT(udp);
 	WINPR_ASSERT(s);
+	const UINT32 oldest = sender_base(udp);
 	UINT16 seq = base;
 	for (size_t x = 0; x < count; x++)
 	{
@@ -1498,27 +1885,17 @@ static void v3_process_ack_vector(rdpUdp* udp, UINT16 base, wStream* s, size_t c
 		if (entry & 0x80)
 		{
 			/* run length: received flag and length */
-			const BOOL received = (entry & 0x40) != 0;
 			const BYTE run = entry & 0x3F;
-			for (BYTE y = 0; y < run; y++)
-			{
-				if (received)
-					acknowledge_seq(udp, seq);
-				else
-					perf_note_loss(udp, seq);
-				seq++;
-			}
+			acknowledge_run(udp, oldest, seq, run, (entry & 0x40) != 0);
+			seq = seq16_add(seq, run);
 		}
 		else
 		{
 			/* state map of 7 packets, bit 0 first */
 			for (BYTE bit = 0; bit < 7; bit++)
 			{
-				if (entry & (1 << bit))
-					acknowledge_seq(udp, seq);
-				else
-					perf_note_loss(udp, seq);
-				seq++;
+				acknowledge_run(udp, oldest, seq, 1, (entry & (1 << bit)) != 0);
+				seq = seq16_add(seq, 1);
 			}
 		}
 	}
@@ -1627,6 +2004,7 @@ static BOOL v3_process_datagram(rdpUdp* udp, BYTE* data, size_t length)
 
 	if ((flags & RDPUDP2_ACK) && (flags & RDPUDP2_ACKVEC))
 		return TRUE;
+	peer_heard(udp);
 
 	if (flags & RDPUDP2_ACK)
 	{
@@ -1638,6 +2016,8 @@ static BOOL v3_process_datagram(rdpUdp* udp, BYTE* data, size_t length)
 		if (!Stream_SafeSeek(s, delayed))                  /* DelayAckTimeAdditions */
 			return TRUE;
 		v3_process_ack(udp, ack);
+		if (!recover_overtaken(udp))
+			return FALSE;
 	}
 
 	if ((flags & RDPUDP2_OVERHEADSIZE) && !Stream_SafeSeek(s, 1))
@@ -1649,8 +2029,10 @@ static BOOL v3_process_datagram(rdpUdp* udp, BYTE* data, size_t length)
 		 * and how long an acknowledgement may wait */
 		if (!Stream_CheckAndLogRequiredLengthWLog(udp->log, s, 3))
 			return TRUE;
-		const size_t maxDelayed = Stream_Get_UINT8(s);   /* MaxDelayedAcks */
-		udp->v3DelayedAckTimeout = Stream_Get_UINT16(s); /* DelayedAckTimeoutInMs */
+		const size_t maxDelayed = Stream_Get_UINT8(s);    /* MaxDelayedAcks */
+		const UINT32 delayTimeout = Stream_Get_UINT16(s); /* DelayedAckTimeoutInMs */
+		udp->v3DelayedAckTimeout =
+		    (delayTimeout > RDPUDP2_MAX_ACK_DELAY_MS) ? RDPUDP2_MAX_ACK_DELAY_MS : delayTimeout;
 		if (maxDelayed == 0)
 			udp->v3MaxDelayedAcks = 1;
 		else if (maxDelayed > RDPUDP2_MAX_DELAYED_ACKS)
@@ -1692,6 +2074,8 @@ static BOOL v3_process_datagram(rdpUdp* udp, BYTE* data, size_t length)
 		if (!Stream_CheckAndLogRequiredLengthWLog(udp->log, s, size))
 			return TRUE;
 		v3_process_ack_vector(udp, base, s, size);
+		if (!recover_overtaken(udp))
+			return FALSE;
 	}
 
 	/* AckOfAcks moves the lower edge of our receive window. It is the only way past a lost
@@ -1794,6 +2178,7 @@ static BOOL send_syn(rdpUdp* udp)
 {
 	WINPR_ASSERT(udp);
 	/* [MS-RDPEUDP] 3.1.5.1.1: zero padded to the MTU, which validates the path MTU */
+	const UINT16 mtu = (udp->synAttempts < RDPUDP_SYN_LARGE_ATTEMPTS) ? RDPUDP_MTU : RDPUDP_MIN_MTU;
 	BYTE syn[RDPUDP_MTU] = WINPR_C_ARRAY_INIT;
 	wStream sbuffer = WINPR_C_ARRAY_INIT;
 	wStream* s = Stream_StaticInit(&sbuffer, syn, sizeof(syn));
@@ -1808,8 +2193,8 @@ static BOOL send_syn(rdpUdp* udp)
 
 	/* RDPUDP_SYNDATA_PAYLOAD */
 	Stream_Write_UINT32_BE(s, udp->initialSequence);
-	Stream_Write_UINT16_BE(s, RDPUDP_MTU); /* uUpStreamMtu */
-	Stream_Write_UINT16_BE(s, RDPUDP_MTU); /* uDownStreamMtu */
+	Stream_Write_UINT16_BE(s, mtu); /* uUpStreamMtu */
+	Stream_Write_UINT16_BE(s, mtu); /* uDownStreamMtu */
 
 	/* RDPUDP_SYNDATAEX_PAYLOAD */
 	Stream_Write_UINT16_BE(s, RDPUDP_VERSION_INFO_VALID);
@@ -1818,10 +2203,11 @@ static BOOL send_syn(rdpUdp* udp)
 		Stream_Write(s, udp->cookieHash, sizeof(udp->cookieHash));
 
 	udp->synSent = now_ms();
+	udp->synMtu = mtu;
 	udp->synAttempts++;
 	WLog_Print(udp->log, WLOG_DEBUG, "sending SYN #%" PRIu32 " offering version 0x%04" PRIx16,
 	           udp->synAttempts, version);
-	return rdpudp_send_raw(udp, syn, sizeof(syn));
+	return rdpudp_send_raw(udp, syn, mtu);
 }
 
 WINPR_ATTR_NODISCARD
@@ -1853,8 +2239,8 @@ static BOOL process_syn_ack(rdpUdp* udp, const BYTE* data, size_t length)
 	}
 
 	const UINT32 peerInitial = Stream_Get_UINT32_BE(s); /* snInitialSequenceNumber */
-	UINT16 upMtu = Stream_Get_UINT16_BE(s);             /* uUpStreamMtu */
-	Stream_Seek_UINT16(s);                              /* uDownStreamMtu */
+	const UINT16 upMtu = Stream_Get_UINT16_BE(s);       /* uUpStreamMtu */
+	const UINT16 downMtu = Stream_Get_UINT16_BE(s);     /* uDownStreamMtu */
 
 	if ((flags & RDPUDP_FLAG_CORRELATION_ID) && !Stream_SafeSeek(s, 32))
 		return TRUE;
@@ -1884,10 +2270,20 @@ static BOOL process_syn_ack(rdpUdp* udp, const BYTE* data, size_t length)
 			break;
 	}
 
-	if ((upMtu < RDPUDP_MIN_MTU) || (upMtu > RDPUDP_MTU))
-		upMtu = RDPUDP_MIN_MTU;
+	/* The smaller of what the server sends and receives: which of the two is our direction depends
+	 * on whose point of view a server takes. No more than our latest SYN, the path took that. */
+	UINT16 mtu = (upMtu < downMtu) ? upMtu : downMtu;
+	if (mtu > udp->synMtu)
+		mtu = udp->synMtu;
+	if (mtu < RDPUDP_MIN_MTU)
+		mtu = RDPUDP_MIN_MTU;
 
-	udp->mtu = upMtu;
+	/* The first round trip. After a second SYN there is no telling which one was answered. */
+	if (udp->synAttempts == 1)
+		note_round_trip(udp, udp->synSent);
+	peer_heard(udp);
+
+	udp->mtu = mtu;
 	udp->version = version;
 	udp->peerWindow = window;
 	udp->peerInitialSequence = peerInitial;
@@ -1896,6 +2292,8 @@ static BOOL process_syn_ack(rdpUdp* udp, const BYTE* data, size_t length)
 	udp->ackVectorStart = seq32_add(peerInitial, 1);
 	udp->lastDelivery = now_ms();
 	udp->state = RDPUDP_STATE_ESTABLISHED;
+	udp->cwnd = RDPUDP_INITIAL_CWND;
+	udp->ssthresh = RDPUDP_MAX_IN_FLIGHT;
 	perf_connected(udp, TRUE);
 
 	if (version == RDPUDP_PROTOCOL_VERSION_3)
@@ -1919,7 +2317,7 @@ static BOOL process_syn_ack(rdpUdp* udp, const BYTE* data, size_t length)
 	}
 
 	WLog_Print(udp->log, WLOG_INFO,
-	           "RDP-UDP connected, protocol version 0x%04" PRIx16 ", MTU %" PRIu16, version, upMtu);
+	           "RDP-UDP connected, protocol version 0x%04" PRIx16 ", MTU %" PRIu16, version, mtu);
 	return flush_send_queue(udp);
 }
 
@@ -1928,9 +2326,6 @@ static BOOL process_datagram(rdpUdp* udp, BYTE* data, size_t length)
 {
 	WINPR_ASSERT(udp);
 	WINPR_ASSERT(data);
-	const UINT64 now = now_ms();
-	v3_note_silence(udp, now);
-	udp->lastReceived = now;
 
 	switch (udp->state)
 	{
@@ -1988,44 +2383,15 @@ static BOOL run_timers(rdpUdp* udp)
 		return FALSE;
 	}
 
-	for (size_t x = 0; x < RDPUDP_MAX_IN_FLIGHT; x++)
-	{
-		rdpudp_pending* p = &udp->pending[x];
-		if (!p->used || (now < p->due))
-			continue;
-		if (p->retransmits >= (v3 ? RDPUDP2_MAX_RETRANSMITS : RDPUDP_MAX_RETRANSMITS))
-		{
-			rdpudp_fail(udp, "a datagram went unacknowledged too many times");
-			return FALSE;
-		}
-		p->retransmits++;
-		p->lossReported = FALSE; /* a new transmission */
-		performance_udp_stats(udp->context, 0, 0, 1, 0);
-		p->rto = (p->rto * 2 > RDPUDP_MAX_RTO_MS) ? RDPUDP_MAX_RTO_MS : p->rto * 2;
-		p->due = now + p->rto;
-		if (udp->version == RDPUDP_PROTOCOL_VERSION_3)
-		{
-			/* [MS-RDPEUDP2] 3.1.5.1.3: a lost packet is resent under a new data sequence
-			 * number, the channel sequence number stays. The AckOfAcks then moves past the
-			 * old one, so the peer stops waiting for it. */
-			const UINT16 coded = WINPR_ASSERTING_INT_CAST(UINT16, udp->nextCoded);
-			p->seq = coded;
-			udp->nextCoded = seq16_add(coded, 1);
-		}
-		else
-		{
-			udp->cwrPending = TRUE;
-		}
-		WLog_Print(udp->log, WLOG_TRACE, "retransmitting 0x%08" PRIx32 " (#%" PRIu32 ")", p->seq,
-		           p->retransmits);
-		if (!rdpudp_transmit(udp, p))
-			return FALSE;
-	}
+	UINT64 due = 0;
+	if (retransmit_due(udp, &due) && (now >= due) && !retransmit_timeout(udp))
+		return FALSE;
 
 	if (now - udp->lastSent >= (v3 ? RDPUDP2_KEEPALIVE_MS : RDPUDP_KEEPALIVE_MS))
 	{
-		if (!rdpudp_send_ack(udp))
+		if (!(v3 ? v3_send_keepalive(udp) : rdpudp_send_ack(udp)))
 			return FALSE;
+		/* also when the socket did not take it, the next one is due an interval later */
 		udp->lastSent = now;
 	}
 
@@ -2200,15 +2566,13 @@ UINT32 rdpudp_get_timeout(const rdpUdp* udp)
 		return WINPR_ASSERTING_INT_CAST(UINT32, timeout);
 	}
 
-	for (size_t x = 0; x < RDPUDP_MAX_IN_FLIGHT; x++)
+	UINT64 due = 0;
+	if (retransmit_due(udp, &due))
 	{
-		const rdpudp_pending* p = &udp->pending[x];
-		if (!p->used)
-			continue;
-		if (p->due <= now)
+		if (due <= now)
 			return 0;
-		if (p->due - now < timeout)
-			timeout = p->due - now;
+		if (due - now < timeout)
+			timeout = due - now;
 	}
 
 	/* an acknowledgement that waits, see ack_when_due */
@@ -2230,7 +2594,7 @@ BOOL rdpudp_check(rdpUdp* udp)
 		return FALSE;
 
 	BYTE* buffer = udp->recvBuffer;
-	while (TRUE)
+	for (size_t round = 0; round < RDPUDP_MAX_RECEIVE_ROUND; round++)
 	{
 		const int rc = _recv(udp->sockfd, (char*)buffer,
 		                     WINPR_ASSERTING_INT_CAST(int, sizeof(udp->recvBuffer)), 0);
@@ -2247,6 +2611,8 @@ BOOL rdpudp_check(rdpUdp* udp)
 			 * queued keeps the socket readable and is read on the next round. */
 			if (error != WSAEWOULDBLOCK)
 				WLog_Print(udp->log, WLOG_DEBUG, "recv failed with %d", error);
+			if (!rdpudp_note_refusal(udp, error))
+				return FALSE;
 			break;
 		}
 

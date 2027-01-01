@@ -86,6 +86,10 @@ extern "C"
 	freerdp_multitransport_get_tunnel_state(rdpContext* context, UINT32 tunnelType);
 
 	/** @brief Sends one dynamic virtual channel PDU over a tunnel. Thread safe.
+	 *
+	 *  Waits while the network takes data slower than it is sent, like a write to the main
+	 *  connection does. Not to be called from TunnelDataReceived with DataOnTunnelThread set.
+	 *
 	 *  @return \b FALSE if the tunnel is not ready, the caller then uses the main connection
 	 *  @since version 3.33.0
 	 */

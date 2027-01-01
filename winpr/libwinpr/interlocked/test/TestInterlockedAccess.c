@@ -2,9 +2,71 @@
 #include <winpr/crt.h>
 #include <winpr/windows.h>
 #include <winpr/interlocked.h>
+#include <winpr/synch.h>
+#include <winpr/thread.h>
+
+/* Every thread passes a number of its own on and takes the one that was there. No matter how they
+ * interleave, none of the numbers may get lost or show up twice. */
+#define EXCHANGE_THREADS 4
+#define EXCHANGE_COUNT 100000
+
+static LONG s_exchange = 0;
+static LONG s_running = 0;
+
+static DWORD WINAPI exchange_thread(LPVOID arg)
+{
+	LONG* number = arg;
+
+	(void)InterlockedIncrement(&s_running);
+	while (InterlockedCompareExchange(&s_running, 0, 0) < EXCHANGE_THREADS)
+		;
+	for (size_t x = 0; x < EXCHANGE_COUNT; x++)
+		*number = InterlockedExchange(&s_exchange, *number);
+	return 0;
+}
+
+static BOOL test_concurrent_exchange(void)
+{
+	BOOL rc = TRUE;
+	HANDLE threads[EXCHANGE_THREADS] = WINPR_C_ARRAY_INIT;
+	LONG numbers[EXCHANGE_THREADS] = WINPR_C_ARRAY_INIT;
+	UINT32 seen = 0;
+
+	for (size_t x = 0; x < EXCHANGE_THREADS; x++)
+	{
+		numbers[x] = (LONG)x + 1;
+		threads[x] = CreateThread(nullptr, 0, exchange_thread, &numbers[x], 0, nullptr);
+		if (!threads[x])
+		{
+			rc = FALSE;
+			/* the others wait for this one */
+			(void)InterlockedIncrement(&s_running);
+		}
+	}
+	for (size_t x = 0; x < EXCHANGE_THREADS; x++)
+	{
+		if (!threads[x])
+			continue;
+		(void)WaitForSingleObject(threads[x], INFINITE);
+		(void)CloseHandle(threads[x]);
+	}
+
+	for (size_t x = 0; x < EXCHANGE_THREADS; x++)
+		seen |= 1u << numbers[x];
+	seen |= 1u << s_exchange;
+	if (seen != (1u << (EXCHANGE_THREADS + 1)) - 1)
+	{
+		printf("InterlockedExchange failure: numbers got lost, seen 0x%02" PRIX32 "\n", seen);
+		rc = FALSE;
+	}
+	return rc;
+}
 
 int TestInterlockedAccess(int argc, char* argv[])
 {
+	if (!test_concurrent_exchange())
+		return -1;
+
 	LONG* Addend = nullptr;
 	LONG* Target = nullptr;
 	LONG oldValue = 0;

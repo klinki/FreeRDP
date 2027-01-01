@@ -258,15 +258,9 @@ static BOOL rdp_read_server_auto_reconnect_cookie(rdpRdp* rdp, wStream* s, logon
 	Stream_Read_UINT32(s, autoReconnectCookie->logonId);    /* LogonId (4 bytes) */
 	Stream_Read(s, autoReconnectCookie->arcRandomBits, 16); /* ArcRandomBits (16 bytes) */
 	p = autoReconnectCookie->arcRandomBits;
-	WLog_DBG(TAG,
-	         "ServerAutoReconnectCookie: Version: %" PRIu32 " LogonId: %" PRIu32
-	         " SecurityVerifier: "
-	         "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8
-	         "%02" PRIX8 ""
-	         "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8
-	         "%02" PRIX8 "",
-	         autoReconnectCookie->version, autoReconnectCookie->logonId, p[0], p[1], p[2], p[3],
-	         p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+	/* the random bits are the secret that logs on to the session, they do not belong in a log */
+	WLog_DBG(TAG, "ServerAutoReconnectCookie: Version: %" PRIu32 " LogonId: %" PRIu32,
+	         autoReconnectCookie->version, autoReconnectCookie->logonId);
 	info->LogonId = autoReconnectCookie->logonId;
 	CopyMemory(info->ArcRandomBits, p, 16);
 
@@ -309,7 +303,6 @@ static BOOL rdp_read_client_auto_reconnect_cookie(rdpRdp* rdp, wStream* s)
 
 static BOOL rdp_write_client_auto_reconnect_cookie(rdpRdp* rdp, wStream* s)
 {
-	BYTE* p = nullptr;
 	ARC_CS_PRIVATE_PACKET* autoReconnectCookie = nullptr;
 	rdpSettings* settings = nullptr;
 
@@ -321,17 +314,8 @@ static BOOL rdp_write_client_auto_reconnect_cookie(rdpRdp* rdp, wStream* s)
 	autoReconnectCookie = settings->ClientAutoReconnectCookie;
 	WINPR_ASSERT(autoReconnectCookie);
 
-	p = autoReconnectCookie->securityVerifier;
-	WINPR_ASSERT(p);
-
-	WLog_DBG(TAG,
-	         "ClientAutoReconnectCookie: Version: %" PRIu32 " LogonId: %" PRIu32 " ArcRandomBits: "
-	         "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8
-	         "%02" PRIX8 ""
-	         "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8 "%02" PRIX8
-	         "%02" PRIX8 "",
-	         autoReconnectCookie->version, autoReconnectCookie->logonId, p[0], p[1], p[2], p[3],
-	         p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+	WLog_DBG(TAG, "ClientAutoReconnectCookie: Version: %" PRIu32 " LogonId: %" PRIu32,
+	         autoReconnectCookie->version, autoReconnectCookie->logonId);
 	if (!Stream_EnsureRemainingCapacity(s, 12ull + 16ull))
 		return FALSE;
 	Stream_Write_UINT32(s, autoReconnectCookie->cbLen);         /* cbLen (4 bytes) */

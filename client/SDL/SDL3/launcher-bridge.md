@@ -52,8 +52,17 @@ one `ended` event. Prompts include string `requestId` values. The launcher repli
 with `auth_response` or `certificate_response`, and may send `cancel` or `focus`.
 Stale session/request identifiers are ignored. Credentials travel only in an
 accepted `auth_response`; managed arguments reject password, certificate bypass,
-console callback, and other authentication overrides. EOF and cancellation wake
-all pending requests and abort the RDP session.
+console callback, and other authentication overrides. That includes login tokens
+(`/endpointfedauth`), another SSPI module, and `/rdp2tcp`, which starts a program.
+The filter (`sdl_launcher_arguments.hpp`) resolves the aliases of an option with
+the table of the command line parser, and `--enable-`/`--disable-` prefixes. EOF
+and cancellation wake all pending requests and abort the RDP session.
+
+A `certificate_request` has the boolean fields `hostnameMismatch` (the certificate
+is not for this host), `gateway` (it belongs to the gateway) and `redirect` (the
+server redirected the client to this host). Clients without these fields do not
+report the reason, so a missing field means unknown, not false. A certificate
+without a valid fingerprint is rejected without a request.
 
 A client advertising `reverse_mouse_wheel` accepts the optional boolean
 `start.reverseMouseWheel`. When true, it reverses both vertical and horizontal
@@ -99,6 +108,11 @@ The query test requires Python 3 and checks exact JSON, poisoned SDL drivers,
 blocking configuration, and rejection of combined arguments before network access.
 It also runs with `-DWITH_LAUNCHER_BRIDGE=OFF` to verify clean query rejection.
 The tests do not open a remote connection or use real credentials.
+
+`TestSDLLauncherArguments` covers the argument filter on every platform. It passes
+every option and alias that the filter allows to the real command line parser, and
+fails if one of them sets a credential, a gateway, a certificate decision or an
+external program.
 
 Also build `TestSDLMonitorDetection`, `TestSDLInputInitialization`, and
 `TestSDLShutdown`, then run `ctest --test-dir <build>/client/SDL/SDL3 -R

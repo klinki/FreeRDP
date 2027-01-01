@@ -8,6 +8,9 @@ set(${MODULE_PREFIX}_DRIVER ${MODULE_NAME}.c)
 set(${MODULE_PREFIX}_TESTS TestRingBuffer.c TestPodArrays.c TestEncodedTypes.c TestSmartcardPack.c
                            TestSmartcardOperations.c
 )
+if(NOT WIN32)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestSignal.c)
+endif()
 
 set(FUZZERS TestFuzzSmartcardOperations.c)
 

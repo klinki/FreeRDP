@@ -1063,6 +1063,45 @@ SSIZE_T freerdp_client_channel_get_registered_event_handles(rdpChannels* channel
 	return rc;
 }
 
+static UINT channels_disconnect_client(rdpChannels* channels, freerdp* instance, int index)
+{
+	WINPR_ASSERT(channels);
+	WINPR_ASSERT(instance);
+
+	ChannelDisconnectedEventArgs e = WINPR_C_ARRAY_INIT;
+	CHANNEL_CLIENT_DATA* pChannelClientData = &channels->clientDataList[index];
+
+	if (pChannelClientData->pChannelInitEventProc)
+	{
+		pChannelClientData->pChannelInitEventProc(pChannelClientData->pInitHandle,
+		                                          CHANNEL_EVENT_DISCONNECTED, nullptr, 0);
+	}
+	else if (pChannelClientData->pChannelInitEventProcEx)
+	{
+		pChannelClientData->pChannelInitEventProcEx(pChannelClientData->lpUserParam,
+		                                            pChannelClientData->pInitHandle,
+		                                            CHANNEL_EVENT_DISCONNECTED, nullptr, 0);
+	}
+
+	CHANNEL_OPEN_DATA* pChannelOpenData = &channels->openDataList[index];
+	EventArgsInit(&e, "freerdp");
+	e.name = pChannelOpenData->stats.channelName;
+	e.pInterface = pChannelOpenData->pInterface;
+	if (PubSub_OnChannelDisconnected(instance->context->pubSub, instance->context, &e) < 0)
+		return ERROR_INTERNAL_ERROR;
+	return CHANNEL_RC_OK;
+}
+
+static BOOL channels_is_drdynvc(rdpChannels* channels, int index)
+{
+	WINPR_ASSERT(channels);
+
+	const CHANNEL_OPEN_DATA* drdynvc =
+	    freerdp_channels_find_channel_open_data_by_name(channels, DRDYNVC_SVC_CHANNEL_NAME);
+	return drdynvc && drdynvc->lpUserParam &&
+	       (drdynvc->lpUserParam == channels->clientDataList[index].lpUserParam);
+}
+
 UINT freerdp_channels_disconnect(rdpChannels* channels, freerdp* instance)
 {
 	UINT error = CHANNEL_RC_OK;
@@ -1074,30 +1113,24 @@ UINT freerdp_channels_disconnect(rdpChannels* channels, freerdp* instance)
 
 	freerdp_channels_check_fds(channels, instance);
 
-	/* tell all libraries we are shutting down */
+	/* Tell all libraries we are shutting down. drdynvc is first: it hands data to other channels
+	 * from a thread of its own (freerdp_channels_set_static_bridge), and only stops that when it is
+	 * disconnected. The others free what they need to receive data. */
 	for (int index = 0; index < channels->clientDataCount; index++)
 	{
-		ChannelDisconnectedEventArgs e = WINPR_C_ARRAY_INIT;
-		CHANNEL_CLIENT_DATA* pChannelClientData = &channels->clientDataList[index];
-
-		if (pChannelClientData->pChannelInitEventProc)
-		{
-			pChannelClientData->pChannelInitEventProc(pChannelClientData->pInitHandle,
-			                                          CHANNEL_EVENT_DISCONNECTED, nullptr, 0);
-		}
-		else if (pChannelClientData->pChannelInitEventProcEx)
-		{
-			pChannelClientData->pChannelInitEventProcEx(pChannelClientData->lpUserParam,
-			                                            pChannelClientData->pInitHandle,
-			                                            CHANNEL_EVENT_DISCONNECTED, nullptr, 0);
-		}
-
-		CHANNEL_OPEN_DATA* pChannelOpenData = &channels->openDataList[index];
-		EventArgsInit(&e, "freerdp");
-		e.name = pChannelOpenData->stats.channelName;
-		e.pInterface = pChannelOpenData->pInterface;
-		if (PubSub_OnChannelDisconnected(instance->context->pubSub, instance->context, &e) < 0)
-			error = ERROR_INTERNAL_ERROR;
+		if (!channels_is_drdynvc(channels, index))
+			continue;
+		const UINT rc = channels_disconnect_client(channels, instance, index);
+		if (rc != CHANNEL_RC_OK)
+			error = rc;
+	}
+	for (int index = 0; index < channels->clientDataCount; index++)
+	{
+		if (channels_is_drdynvc(channels, index))
+			continue;
+		const UINT rc = channels_disconnect_client(channels, instance, index);
+		if (rc != CHANNEL_RC_OK)
+			error = rc;
 	}
 
 	channels->connected = FALSE;

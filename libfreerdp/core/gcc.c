@@ -819,6 +819,8 @@ BOOL gcc_read_server_data_blocks(wStream* s, rdpMcs* mcs, UINT16 length)
 	WINPR_ASSERT(s);
 	WINPR_ASSERT(mcs);
 
+	BOOL gotMultitransport = FALSE;
+
 	while (offset < length)
 	{
 		char buffer[64] = WINPR_C_ARRAY_INIT;
@@ -880,6 +882,7 @@ BOOL gcc_read_server_data_blocks(wStream* s, rdpMcs* mcs, UINT16 length)
 				break;
 
 			case SC_MULTITRANSPORT:
+				gotMultitransport = TRUE;
 				if (!gcc_read_server_multitransport_channel_data(sub, mcs))
 				{
 					WLog_Print(mcs->log, WLOG_ERROR,
@@ -905,6 +908,15 @@ BOOL gcc_read_server_data_blocks(wStream* s, rdpMcs* mcs, UINT16 length)
 			           "gcc_read_server_data_blocks: ignoring %" PRIuz " bytes with type=%s", rest,
 			           gcc_block_type_string(type, buffer, sizeof(buffer)));
 		}
+	}
+
+	/* [MS-RDPBCGR] 2.2.1.4.6: the block is how a server says which multitransport features both
+	 * sides use. Without it that is none, not everything this side offered. */
+	if (!gotMultitransport)
+	{
+		rdpSettings* settings = mcs_get_settings(mcs);
+		if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags, 0))
+			return FALSE;
 	}
 
 	return TRUE;
