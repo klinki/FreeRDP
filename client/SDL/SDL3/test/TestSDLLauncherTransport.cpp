@@ -568,6 +568,18 @@ namespace
 			            getString(event.get(), "requestId") == "upload-1" &&
 			            getNumber(transfer, "completedBytes") == 10,
 			        "Wrong upload event");
+			SdlClipProgress refused;
+			refused.sequence = 1;
+			refused.phase = SdlClipPhase::Failed;
+			refused.failure = SdlClipFailure::InvalidName;
+			refused.fileName = "a\\b";
+			require(c.bridge->sendClipboardUpload("upload-2", refused), "Refusal not sent");
+			event = c.next();
+			transfer = WINPR_JSON_GetObjectItemCaseSensitive(event.get(), "clipboardTransfer");
+			require(getString(transfer, "phase") == "failed" &&
+			            getString(transfer, "failure") == "invalidName" &&
+			            getString(transfer, "fileName") == "a\\b",
+			        "Wrong refusal event");
 			progress.sequence = 5;
 			progress.phase = SdlClipPhase::Failed;
 			progress.failure = SdlClipFailure::TimedOut;

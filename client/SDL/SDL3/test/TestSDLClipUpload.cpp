@@ -103,5 +103,23 @@ int main()
 		check(upload.cancel(reports[0].id).size() == 1);
 		check(upload.stop(1).empty() && upload.allows(1, 0, 40));
 	}
+	{
+		// A refused copy is reported once, until the next copy.
+		SdlClipUpload upload;
+		check(!upload.refused());
+		auto reports = upload.refuse(SdlClipFailure::InvalidName, "a\\b");
+		check(reports.size() == 1 && upload.refused());
+		const auto id = reports[0].id;
+		const auto& progress = reports[0].progress;
+		check(progress.phase == SdlClipPhase::Failed && progress.sequence == 1);
+		check(progress.failure == SdlClipFailure::InvalidName && progress.fileName == "a\\b");
+		check(upload.refuse(SdlClipFailure::InvalidName, "a\\b").empty());
+		upload.copied();
+		check(!upload.refused());
+		reports = upload.refuse(SdlClipFailure::TooManyFiles, "");
+		check(reports.size() == 1 && reports[0].id != id);
+		upload.disconnect();
+		check(!upload.refused());
+	}
 	return 0;
 }

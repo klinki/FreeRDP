@@ -757,9 +757,10 @@ bool SdlLauncher::sendClipboardProgress(const char* type, const std::string& req
 		number(transfer, "fileCount", static_cast<double>(*progress.fileCount));
 		if (progress.fileIndex)
 			number(transfer, "fileIndex", static_cast<double>(*progress.fileIndex));
-		if (progress.fileIndex && !progress.fileName.empty())
-			text(transfer, "fileName", progress.fileName.c_str());
 	}
+	if (!progress.fileName.empty() && ((progress.fileCount && progress.fileIndex) ||
+	                                   (progress.failure == SdlClipFailure::InvalidName)))
+		text(transfer, "fileName", progress.fileName.c_str());
 	if (progress.phase == SdlClipPhase::Failed)
 		text(transfer, "failure", sdlClipFailureName(progress.failure));
 	// Progress may be skipped while the launcher is busy, the end of a transfer may not.

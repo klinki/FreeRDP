@@ -155,6 +155,35 @@ int TestClientClipboardFiles(int argc, char* argv[])
 	CHECK(strcmp(cliprdr_file_context_get_local_path(file, 5, 0), at("folder/a")) == 0);
 	CHECK(strcmp(cliprdr_file_context_get_local_path(file, 6, 0), at("folder/b")) == 0);
 
+	/* Limits are off by default. Entries count folders, and what is inside them. */
+	const CLIPRDR_LOCK_CLIPBOARD_DATA third = { .clipDataId = 7 };
+	char name[64] = WINPR_C_ARRAY_INIT;
+	CHECK(cliprdr.ServerLockClipboardData(&cliprdr, &third) == CHANNEL_RC_OK);
+	CHECK(create_file("folder/c\\d"));
+	(void)snprintf(uris, sizeof(uris), "file://%s", at("folder"));
+	CHECK(cliprdr_file_context_update_client_data(file, uris, strlen(uris)));
+	CHECK(cliprdr_file_context_get_local_files_error(file, name, sizeof(name)) ==
+	      CLIPRDR_LOCAL_FILES_OK);
+	cliprdr_file_context_set_local_file_limits(file, 100, 60000);
+	CHECK(!cliprdr_file_context_update_client_data(file, uris, strlen(uris)));
+	CHECK(cliprdr_file_context_get_local_files_error(file, name, sizeof(name)) ==
+	      CLIPRDR_LOCAL_FILES_INVALID_NAME);
+	CHECK(strcmp(name, "c\\d") == 0);
+	CHECK(!cliprdr_file_context_get_local_path(file, 7, 0));
+	(void)snprintf(other, sizeof(other), "file://%s", at("folder/c\\d"));
+	CHECK(!cliprdr_file_context_update_client_data(file, other, strlen(other)));
+	CHECK(unlink(at("folder/c\\d")) == 0);
+	cliprdr_file_context_set_local_file_limits(file, 5, 60000);
+	CHECK(!cliprdr_file_context_update_client_data(file, uris, strlen(uris)));
+	CHECK(cliprdr_file_context_get_local_files_error(file, name, sizeof(name)) ==
+	      CLIPRDR_LOCAL_FILES_TOO_MANY);
+	CHECK(name[0] == '\0');
+	cliprdr_file_context_set_local_file_limits(file, 6, 60000);
+	CHECK(cliprdr_file_context_update_client_data(file, uris, strlen(uris)));
+	CHECK(cliprdr_file_context_get_local_files_error(file, name, sizeof(name)) ==
+	      CLIPRDR_LOCAL_FILES_OK);
+	CHECK(matching_entries(file, 7, uris) == 6);
+
 	rc = 0;
 fail:
 	if (file)

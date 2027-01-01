@@ -79,7 +79,11 @@ enum class SdlClipFailure
 	Unavailable,
 	Destination,
 	TimedOut,
-	Busy
+	Busy,
+	/* local files that are not announced to the server */
+	TooManyFiles,
+	TooSlow,
+	InvalidName
 };
 
 [[nodiscard]] const char* sdlClipPhaseName(SdlClipPhase phase);

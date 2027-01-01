@@ -170,6 +170,27 @@ extern "C"
 	    CliprdrFileContext* file, cliprdr_local_file_allow_fn allow, cliprdr_local_file_read_fn read,
 	    cliprdr_local_files_unlocked_fn unlocked, void* userdata);
 
+	/** Why \b cliprdr_file_context_update_client_data refused the files. */
+	typedef enum
+	{
+		CLIPRDR_LOCAL_FILES_OK,
+		CLIPRDR_LOCAL_FILES_TOO_MANY,
+		CLIPRDR_LOCAL_FILES_TOO_SLOW,
+		CLIPRDR_LOCAL_FILES_INVALID_NAME /* not allowed on Windows */
+	} CLIPRDR_LOCAL_FILES_ERROR;
+
+	/** Limits the listing of local files for the server, including what is inside folders, and
+	 * refuses names Windows does not allow. 0 entries turns this off, which is the default.
+	 * The time is checked between files, and WinPR lists the files once more afterwards. */
+	FREERDP_API void cliprdr_file_context_set_local_file_limits(CliprdrFileContext* file,
+	                                                            size_t maxEntries,
+	                                                            UINT32 maxMilliseconds);
+
+	/** The reason of the last refusal, and for a refused name that name without its folder. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API CLIPRDR_LOCAL_FILES_ERROR cliprdr_file_context_get_local_files_error(
+	    CliprdrFileContext* file, char* name, size_t size);
+
 	/** The path of an announced local file or folder. Only valid within a read callback. */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* cliprdr_file_context_get_local_path(CliprdrFileContext* file,

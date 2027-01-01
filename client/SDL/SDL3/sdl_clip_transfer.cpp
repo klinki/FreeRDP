@@ -181,6 +181,12 @@ const char* sdlClipFailureName(SdlClipFailure failure)
 			return "timedOut";
 		case SdlClipFailure::Busy:
 			return "busy";
+		case SdlClipFailure::TooManyFiles:
+			return "tooManyFiles";
+		case SdlClipFailure::TooSlow:
+			return "tooSlow";
+		case SdlClipFailure::InvalidName:
+			return "invalidName";
 		case SdlClipFailure::Unavailable:
 		case SdlClipFailure::None:
 		default:

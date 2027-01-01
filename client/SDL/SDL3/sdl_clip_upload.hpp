@@ -126,10 +126,37 @@ class SdlClipUpload
 		return (found == _pastes.end()) ? Reports{} : end(found, SdlClipPhase::Cancelled);
 	}
 
+	/** The copied files are not announced to the server. It asks for their list again and again,
+	 * and listing them can take seconds, so this stands until the next copy. */
+	[[nodiscard]] Reports refuse(SdlClipFailure failure, const std::string& name)
+	{
+		if (_refused)
+			return {};
+		_refused = true;
+		SdlClipProgress progress;
+		progress.sequence = 1;
+		progress.phase = SdlClipPhase::Failed;
+		progress.failure = failure;
+		progress.fileName = name;
+		return { { "upload-" + std::to_string(++_lastId), progress } };
+	}
+
+	[[nodiscard]] bool refused() const
+	{
+		return _refused;
+	}
+
+	/** Something else was copied, or the same files again. */
+	void copied()
+	{
+		_refused = false;
+	}
+
 	/** The channel is gone. Its launcher ends the reported pastes itself. */
 	void disconnect()
 	{
 		_pastes.clear();
+		_refused = false;
 	}
 
   private:
@@ -162,4 +189,5 @@ class SdlClipUpload
 
 	std::map<std::uint32_t, Paste> _pastes; /* by clipboard data lock */
 	std::uint64_t _lastId = 0;
+	bool _refused = false;
 };

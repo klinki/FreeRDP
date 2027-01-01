@@ -199,6 +199,8 @@ class sdlClip
 	/* Called on the channel thread while the server pastes local files. */
 	static BOOL localFileAllowed(void* userdata, UINT32 clipDataId, UINT32 listIndex, UINT64 offset);
 	void cancelUpload(const std::string& id);
+	/* Whether the copied files were refused. Reports a refusal by the last listing. */
+	[[nodiscard]] bool localFilesRefused(bool listed);
 	static void localFileRead(void* userdata, const CLIPRDR_LOCAL_FILE_READ* read);
 	static void localFilesUnlocked(void* userdata, UINT32 clipDataId);
 	std::mutex _upload_lock;

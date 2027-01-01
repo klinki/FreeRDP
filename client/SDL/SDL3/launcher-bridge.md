@@ -374,6 +374,13 @@ until the next copy, even after a cancelled paste, so a launcher should also tre
 paste without events for several seconds as ended, and as running again when another
 event arrives. Within a paste Windows leaves well under a second between two reads.
 
+Files that cannot be pasted are not offered to the server, and one `clipboard_upload` event
+with the phase `failed` gives the reason in `failure`: `tooManyFiles` for more than 50,000
+files and folders, `tooSlow` when listing them took too long (about 5 seconds), and
+`invalidName` for a name Windows does not allow, which `fileName` holds without its folder.
+The server asks for the list several times. The client refuses without listing the files
+again until something is copied on the Mac.
+
 Pastes that take less than a second are not reported. After that, events are sent at
 most four times per second, and the last one always.
 
