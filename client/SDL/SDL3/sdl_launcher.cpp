@@ -171,6 +171,24 @@ namespace
 		result = static_cast<uint64_t>(value);
 		return true;
 	}
+	/* Indexes of a held listing, which has at most 4096 entries. */
+	bool clipboardSelection(WINPR_JSON* json, std::vector<uint64_t>& result)
+	{
+		constexpr size_t limit = 4096;
+		if (!WINPR_JSON_IsArray(json))
+			return false;
+		const size_t count = WINPR_JSON_GetArraySize(json);
+		if ((count == 0) || (count > limit))
+			return false;
+		for (size_t x = 0; x < count; x++)
+		{
+			uint64_t index = 0;
+			if (!integer(WINPR_JSON_GetArrayItem(json, x), 0, index))
+				return false;
+			result.push_back(index);
+		}
+		return true;
+	}
 	void number(WINPR_JSON* obj, const char* key, double value)
 	{
 		std::ignore = WINPR_JSON_AddNumberToObject(obj, key, value);
@@ -533,11 +551,20 @@ bool SdlLauncher::receive(Json event)
 		const bool destination = WINPR_JSON_IsString(item(event.get(), "clipboardDestination"));
 		const auto hold = item(event.get(), "clipboardHold");
 		const auto holdId = str(event.get(), "clipboardHold");
+		const auto selection = item(event.get(), "clipboardSelection");
 		uint64_t entry = 0;
-		const bool valid =
-		    hold ? (WINPR_JSON_IsString(hold) && !holdId.empty() && holdId.size() <= 128 &&
-		            integer(item(event.get(), "clipboardEntry"), 0, entry))
-		         : validOffer;
+		std::vector<uint64_t> entries;
+		bool valid = validOffer;
+		if (hold)
+		{
+			valid = WINPR_JSON_IsString(hold) && !holdId.empty() && holdId.size() <= 128;
+			if (!selection)
+				valid = valid && integer(item(event.get(), "clipboardEntry"), 0, entry);
+			else
+				valid = valid && clipboardSelection(selection, entries);
+		}
+		else if (selection)
+			valid = false; /* never the whole offer instead */
 		if (!available || !destination || !valid)
 		{
 			SdlClipProgress failed;
@@ -548,7 +575,9 @@ bool SdlLauncher::receive(Json event)
 			return true;
 		}
 		const auto path = str(event.get(), "clipboardDestination");
-		if (hold)
+		if (hold && selection)
+			_clipboardHandler->receiveHeldClipboardFiles(id, path, holdId, entries);
+		else if (hold)
 			_clipboardHandler->receiveHeldClipboardFile(id, path, holdId, entry);
 		else
 			_clipboardHandler->receiveClipboardFiles(id, path, offer);

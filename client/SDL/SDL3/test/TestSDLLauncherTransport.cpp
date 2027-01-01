@@ -436,6 +436,16 @@ namespace
 			events.push_back("receive " + requestId + " " + path + " " + holdId + " " +
 			                 std::to_string(entry));
 		}
+		void receiveHeldClipboardFiles(const std::string& requestId, const std::string& path,
+		                               const std::string& holdId,
+		                               const std::vector<uint64_t>& entries) override
+		{
+			std::lock_guard lock(mutex);
+			std::string event = "select " + requestId + " " + path + " " + holdId;
+			for (const auto entry : entries)
+				event += " " + std::to_string(entry);
+			events.push_back(event);
+		}
 	};
 	double getNumber(WINPR_JSON* json, const char* key)
 	{
@@ -611,19 +621,32 @@ namespace
 		c.command("clipboard_receive", ",\"requestId\":\"r3\"" + receive +
 		                                   "7,\"clipboardEntry\":0,\"clipboardOffer\":5");
 		requireTransferFailure(c, "r3", "unavailable");
+		for (const char* selection : { "[]", "3", "null", "[0,-1]", "[0,1.5]", "[0,\"1\"]" })
+		{
+			c.command("clipboard_receive", ",\"requestId\":\"r5\"" + receive +
+			                                   "\"h1\",\"clipboardEntry\":0,\"clipboardSelection\":" +
+			                                   selection);
+			requireTransferFailure(c, "r5", "unavailable");
+		}
+		c.command("clipboard_receive", ",\"requestId\":\"r6\",\"clipboardDestination\":\"/tmp\","
+		                               "\"clipboardOffer\":5,\"clipboardSelection\":[0]");
+		requireTransferFailure(c, "r6", "unavailable");
 
 		c.command("clipboard_hold", ",\"requestId\":\"h1\",\"clipboardOffer\":42");
 		c.command("clipboard_receive",
 		          ",\"requestId\":\"r4\"" + receive + "\"h1\",\"clipboardEntry\":0");
+		c.command("clipboard_receive",
+		          ",\"requestId\":\"r7\"" + receive + "\"h1\",\"clipboardSelection\":[2,0]");
 		c.command("clipboard_release", ",\"requestId\":\"h1\"");
 		eventually(
 		    [&]
 		    {
 			    std::lock_guard lock(handler.mutex);
-			    return handler.events.size() == 3;
+			    return handler.events.size() == 4;
 		    },
 		    "Hold commands not forwarded");
 		require(handler.events == std::vector<std::string>{ "hold h1 42", "receive r4 /tmp h1 0",
+		                                                    "select r7 /tmp h1 2 0",
 		                                                    "release h1" },
 		        "Wrong forwarded hold commands");
 		require(handler.received.empty(), "Held receive forwarded as a whole offer");

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits.h>
+#include <set>
 #include <sstream>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -271,6 +272,35 @@ std::optional<SdlClipFileList> SdlClipFileList::single(std::size_t index) const
 	list.topLevelCount = 1;
 	list.fileCount = 1;
 	list.totalBytes = file.size;
+	return list;
+}
+
+std::optional<SdlClipFileList>
+SdlClipFileList::select(const std::vector<std::uint64_t>& indexes) const
+{
+	const std::set<std::uint64_t> selected(indexes.begin(), indexes.end());
+	if (selected.empty() || (*selected.rbegin() >= files.size()))
+		return std::nullopt;
+
+	SdlClipFileList list;
+	std::set<std::string> topLevel;
+	std::optional<std::uint64_t> total = 0;
+	for (const auto index : selected)
+	{
+		const auto& file = files[static_cast<std::size_t>(index)];
+		topLevel.insert(file.path.substr(0, file.path.find('/')));
+		if (!file.directory)
+		{
+			list.fileCount++;
+			if (total && file.size && (*total <= UINT64_MAX - *file.size))
+				*total += *file.size;
+			else
+				total.reset();
+		}
+		list.files.push_back(file);
+	}
+	list.topLevelCount = topLevel.size();
+	list.totalBytes = total;
 	return list;
 }
 

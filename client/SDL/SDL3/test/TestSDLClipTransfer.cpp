@@ -332,6 +332,43 @@ static void testSingleFile()
 	CHECK(!list.single(1)->totalBytes);
 }
 
+static void testSelection()
+{
+	const std::vector<std::pair<std::string, bool>> entries = {
+		{ "a.zip", false }, { "folder", true }, { "folder/b.bin", false }, { "c.rar", false }
+	};
+	SdlClipFileList list;
+	for (const auto& [path, directory] : entries)
+	{
+		SdlClipFile file;
+		file.path = path;
+		file.directory = directory;
+		file.listIndex = static_cast<std::uint32_t>(list.files.size());
+		if (!directory)
+			file.size = 10 + list.files.size();
+		list.files.push_back(file);
+	}
+
+	CHECK(!list.select({}));
+	CHECK(!list.select(std::vector<std::uint64_t>{ 4 }));
+	const auto one = list.select({ 0 });
+	CHECK(one && one->files.size() == 1 && one->fileCount == 1 && one->topLevelCount == 1);
+	CHECK(one->totalBytes && *one->totalBytes == 10);
+
+	/* In the order of the list, each once, and below their folders. */
+	const auto several = list.select({ 3, 2, 1, 3 });
+	CHECK(several && several->files.size() == 3);
+	CHECK(several->files[0].path == "folder" && several->files[1].path == "folder/b.bin");
+	CHECK(several->files[2].path == "c.rar" && several->files[2].listIndex == 3);
+	CHECK(several->fileCount == 2 && several->topLevelCount == 2);
+	CHECK(several->totalBytes && *several->totalBytes == 25);
+
+	list.files[3].size.reset();
+	const std::vector<std::uint64_t> unknown = { 2, 3 };
+	CHECK(!list.select(unknown)->totalBytes);
+	CHECK(list.select({ 2 })->totalBytes.has_value());
+}
+
 static void testFolderUris()
 {
 	const auto trim = [](std::string text)
@@ -352,6 +389,7 @@ int main()
 	testFolderUris();
 	testFileList();
 	testSingleFile();
+	testSelection();
 	testTransfer();
 	testCancelAndFailure();
 	testDestination();

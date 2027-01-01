@@ -392,6 +392,12 @@ name into `clipboardDestination`. Progress, cancellation, failures and the limit
 receive at a time are the same as for a whole offer. A malformed hold is refused and
 never receives the whole offer.
 
+With `clipboardSelection`, an array of 1 to 4096 listing indexes, in place of
+`clipboardEntry`, it receives those entries as a whole offer would: in the order of the
+listing, with their folders, and with progress over the selected files only. Selecting a
+folder does not select what is inside it. One unknown index refuses the request with
+`unavailable`, and so does `clipboardSelection` without `clipboardHold`.
+
 `clipboard_release` with the hold's `requestId` ends it. A receive that is running
 finishes first. Holds do not survive a disconnect or an automatic reconnect: a later
 receive then fails with `sourceChanged`.

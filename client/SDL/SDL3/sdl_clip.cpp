@@ -426,27 +426,20 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 	void receiveHeldClipboardFile(const std::string& requestId, const std::string& destination,
 	                              const std::string& holdId, uint64_t entry) override
 	{
-		std::unique_lock lock(_mutex);
-		if (!idle(lock))
-		{
-			refuseReceive(requestId, SdlClipFailure::Busy, "another receive is running");
-			return;
-		}
+		receiveHeld(
+		    requestId, destination, holdId,
+		    [entry](const SdlClipFileList& list) { return list.single(entry); },
+		    "the entry is not a file");
+	}
 
-		const auto hold = _holds.find(holdId);
-		if ((hold == _holds.end()) || !_wake)
-		{
-			refuseReceive(requestId, SdlClipFailure::SourceChanged, "the offer is not held");
-			return;
-		}
-		auto list = hold->second->list.single(entry);
-		if (!list)
-		{
-			refuseReceive(requestId, SdlClipFailure::Unavailable, "the entry is not a file");
-			return;
-		}
-		start(requestId, destination, hold->second->file, hold->second->offer, std::move(*list),
-		      hold->second);
+	void receiveHeldClipboardFiles(const std::string& requestId, const std::string& destination,
+	                               const std::string& holdId,
+	                               const std::vector<uint64_t>& entries) override
+	{
+		receiveHeld(
+		    requestId, destination, holdId,
+		    [&entries](const SdlClipFileList& list) { return list.select(entries); },
+		    "an entry is not in the listing");
 	}
 
 	void holdClipboardFiles(const std::string& holdId, uint64_t offer) override
@@ -583,6 +576,33 @@ class SdlClipReceiver : public SdlClipboardTransferHandler
 		WLog_Print(_clip._log, refusalLevel(failure), "clipboard listing refused (%s): %s",
 		           sdlClipFailureName(failure), reason);
 		std::ignore = bridge.sendClipboardListingFailure(holdId, failure);
+	}
+
+	template <typename Choose>
+	void receiveHeld(const std::string& requestId, const std::string& destination,
+	                 const std::string& holdId, Choose choose, const char* missing)
+	{
+		std::unique_lock lock(_mutex);
+		if (!idle(lock))
+		{
+			refuseReceive(requestId, SdlClipFailure::Busy, "another receive is running");
+			return;
+		}
+
+		const auto hold = _holds.find(holdId);
+		if ((hold == _holds.end()) || !_wake)
+		{
+			refuseReceive(requestId, SdlClipFailure::SourceChanged, "the offer is not held");
+			return;
+		}
+		std::optional<SdlClipFileList> list = choose(hold->second->list);
+		if (!list)
+		{
+			refuseReceive(requestId, SdlClipFailure::Unavailable, missing);
+			return;
+		}
+		start(requestId, destination, hold->second->file, hold->second->offer, std::move(*list),
+		      hold->second);
 	}
 
 	[[nodiscard]] std::optional<SdlClipFileList> currentOffer(std::uint64_t offer,

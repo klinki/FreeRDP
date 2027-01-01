@@ -48,6 +48,11 @@ struct SdlClipFileList
 	/** The file at an index of files, alone and without its folders. Empty for a folder. */
 	[[nodiscard]] std::optional<SdlClipFileList> single(std::size_t index) const;
 
+	/** The entries at these indexes of files, with their folders, in the order of the list.
+	 * Empty when there is none, or when an index is unknown. */
+	[[nodiscard]] std::optional<SdlClipFileList>
+	select(const std::vector<std::uint64_t>& indexes) const;
+
 	/** Whether Finder paste may read this offer without a long block. */
 	[[nodiscard]] bool smallEnoughForFinder() const;
 };

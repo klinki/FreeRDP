@@ -35,6 +35,11 @@ class SdlClipboardTransferHandler
 	virtual void receiveHeldClipboardFile(const std::string& requestId,
 	                                      const std::string& destination,
 	                                      const std::string& holdId, uint64_t entry) = 0;
+	/* Receives several entries of a held offer, with their folders. */
+	virtual void receiveHeldClipboardFiles(const std::string& requestId,
+	                                       const std::string& destination,
+	                                       const std::string& holdId,
+	                                       const std::vector<uint64_t>& entries) = 0;
 };
 
 class SdlLauncher
