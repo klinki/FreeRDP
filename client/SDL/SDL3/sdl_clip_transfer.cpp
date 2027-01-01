@@ -83,6 +83,23 @@ namespace
 		return text;
 	}
 
+	std::string parentPath(const std::string& path)
+	{
+		const auto slash = path.rfind('/');
+		return (slash == std::string::npos) ? std::string() : path.substr(0, slash);
+	}
+
+	std::string baseName(const std::string& path)
+	{
+		const auto slash = path.rfind('/');
+		return (slash == std::string::npos) ? path : path.substr(slash + 1);
+	}
+
+	std::string joined(const std::string& folder, const std::string& name)
+	{
+		return folder.empty() ? name : folder + "/" + name;
+	}
+
 	/* As Windows names them: "Report.pdf", "Report (2).pdf", "Report (3).pdf". */
 	std::string candidateName(const std::string& name, unsigned attempt, bool directory)
 	{
@@ -187,6 +204,10 @@ const char* sdlClipFailureName(SdlClipFailure failure)
 			return "tooSlow";
 		case SdlClipFailure::InvalidName:
 			return "invalidName";
+		case SdlClipFailure::PathTooLong:
+			return "pathTooLong";
+		case SdlClipFailure::Unreadable:
+			return "unreadable";
 		case SdlClipFailure::Unavailable:
 		case SdlClipFailure::None:
 		default:
@@ -203,6 +224,8 @@ bool SdlClipFileList::fromDescriptors(const FILEDESCRIPTORW* descriptors, std::s
 	if (count > UINT32_MAX)
 		return false;
 
+	std::set<std::string> folders;        /* at the top level */
+	std::set<std::string> impliedFolders; /* only named in the path of what is inside them */
 	bool sizesKnown = true;
 	std::uint64_t total = 0;
 	for (std::size_t x = 0; x < count; x++)
@@ -237,8 +260,15 @@ bool SdlClipFileList::fromDescriptors(const FILEDESCRIPTORW* descriptors, std::s
 				file.modified = static_cast<std::int64_t>((time - unixEpochInFileTime) / 10000000ull);
 		}
 
-		if (file.path.find('/') == std::string::npos)
+		const auto slash = file.path.find('/');
+		if (slash != std::string::npos)
+			impliedFolders.insert(file.path.substr(0, slash));
+		else
+		{
 			list.topLevelCount++;
+			if (file.directory)
+				folders.insert(file.path);
+		}
 		if (!file.directory)
 		{
 			list.fileCount++;
@@ -247,6 +277,8 @@ bool SdlClipFileList::fromDescriptors(const FILEDESCRIPTORW* descriptors, std::s
 		}
 		list.files.push_back(std::move(file));
 	}
+	for (const auto& folder : impliedFolders)
+		list.topLevelCount += 1 - folders.count(folder);
 	if (sizesKnown)
 		list.totalBytes = total;
 	return true;
@@ -266,28 +298,6 @@ bool SdlClipFileList::parse(const std::uint8_t* data, std::size_t size, SdlClipF
 	return rc;
 }
 
-std::size_t sdlTrimFolderUris(char* data, std::size_t size)
-{
-	std::size_t out = 0;
-	std::size_t line = 0; /* start of the current line in the output */
-	for (std::size_t x = 0; x <= size; x++)
-	{
-		const bool end = (x == size) || (data[x] == '\r') || (data[x] == '\n') || (data[x] == '\0');
-		if (end)
-		{
-			/* Keep the root folder, file:/// */
-			if ((out > line + 1) && (data[out - 1] == '/') && (data[out - 2] != '/'))
-				out--;
-		}
-		if (x == size)
-			break;
-		data[out++] = data[x];
-		if (end)
-			line = out;
-	}
-	return out;
-}
-
 std::optional<SdlClipFileList> SdlClipFileList::single(std::size_t index) const
 {
 	if (index >= files.size() || files[index].directory)
@@ -295,7 +305,7 @@ std::optional<SdlClipFileList> SdlClipFileList::single(std::size_t index) const
 	SdlClipFileList list;
 	list.files.push_back(files[index]);
 	auto& file = list.files.front();
-	file.path = split(file.path).back();
+	file.path = baseName(file.path);
 	list.topLevelCount = 1;
 	list.fileCount = 1;
 	list.totalBytes = file.size;
@@ -329,6 +339,14 @@ SdlClipFileList::select(const std::vector<std::uint64_t>& indexes) const
 	return list;
 }
 
+bool SdlClipFileList::hasSameNames() const
+{
+	std::unordered_set<std::string> paths;
+	return std::any_of(files.begin(), files.end(), [&paths](const auto& file) {
+		return !paths.insert(lowerCase(file.path)).second;
+	});
+}
+
 bool SdlClipFileList::smallEnoughForFinder() const
 {
 	return totalBytes && (*totalBytes <= finderByteLimit) && (files.size() <= finderEntryLimit);
@@ -342,7 +360,12 @@ SdlClipTransfer::SdlClipTransfer(SdlClipFileList list, int destination, SdlClipS
       _report(std::move(report)), _cancelled(cancelled)
 {
 	for (const auto& file : _list.files)
-		_listedNames.insert(lowerCase(file.path.substr(0, file.path.find('/'))));
+	{
+		const auto path = lowerCase(file.path);
+		for (auto end = path.find('/'); end != std::string::npos; end = path.find('/', end + 1))
+			_listedPaths.insert(path.substr(0, end));
+		_listedPaths.insert(path);
+	}
 }
 
 SdlClipTransfer::~SdlClipTransfer()
@@ -477,27 +500,29 @@ SdlClipTransfer::Outcome SdlClipTransfer::prepare()
 	return { SdlClipPhase::Copying, SdlClipFailure::None };
 }
 
-bool SdlClipTransfer::takenByList(const std::string& candidate, unsigned attempt) const
+bool SdlClipTransfer::takenByList(const std::string& folder, const std::string& candidate,
+                                  unsigned attempt) const
 {
-	return (attempt > 1) && (_listedNames.count(lowerCase(candidate)) > 0);
+	return (attempt > 1) && (_listedPaths.count(lowerCase(joined(folder, candidate))) > 0);
 }
 
-int SdlClipTransfer::topLevelDirectory(const std::string& name, bool create)
+int SdlClipTransfer::openFolder(int parent, const std::string& path)
 {
-	for (const auto& [remote, local] : _topLevelNames)
-		if (remote == name)
-			return openDirectoryAt(_destination, local);
-	if (!create)
-		return -1;
+	const auto known = _folders.find(path);
+	if (known != _folders.end())
+		return openDirectoryAt(parent, known->second);
+
+	const auto folder = parentPath(path);
+	const auto name = baseName(path);
 	for (unsigned attempt = 1; attempt <= maxNameAttempts; attempt++)
 	{
 		const auto local = candidateName(name, attempt, true);
-		if (takenByList(local, attempt))
+		if (takenByList(folder, local, attempt))
 			continue;
-		if (mkdirat(_destination, local.c_str(), 0777) == 0)
+		if (mkdirat(parent, local.c_str(), 0777) == 0)
 		{
-			_topLevelNames.emplace_back(name, local);
-			return openDirectoryAt(_destination, local);
+			_folders.emplace(path, local);
+			return openDirectoryAt(parent, local);
 		}
 		if (errno != EEXIST)
 			return -1;
@@ -505,26 +530,24 @@ int SdlClipTransfer::topLevelDirectory(const std::string& name, bool create)
 	return -1;
 }
 
-int SdlClipTransfer::parentDirectory(const std::vector<std::string>& components)
+int SdlClipTransfer::parentFolder(const std::string& path)
 {
-	Descriptor directory(topLevelDirectory(components.front(), true));
-	if (directory.get() < 0)
-		return -1;
-	for (std::size_t x = 1; x + 1 < components.size(); x++)
+	Descriptor folder(dup(_destination));
+	for (auto end = path.find('/'); (end != std::string::npos) && (folder.get() >= 0);
+	     end = path.find('/', end + 1))
 	{
-		if ((mkdirat(directory.get(), components[x].c_str(), 0777) != 0) && (errno != EEXIST))
-			return -1;
-		const int next = openDirectoryAt(directory.get(), components[x]);
-		if (next < 0)
-			return -1;
-		directory.reset(next);
+		const int next = openFolder(folder.get(), path.substr(0, end));
+		const int error = errno;
+		folder.reset(next);
+		errno = error;
 	}
-	return directory.release();
+	return folder.release();
 }
 
-SdlClipTransfer::Outcome SdlClipTransfer::download(int parent, const std::string& name,
-                                                   const SdlClipFile& file, bool unique)
+SdlClipTransfer::Outcome SdlClipTransfer::download(int parent, const SdlClipFile& file)
 {
+	const auto folder = parentPath(file.path);
+	const auto name = baseName(file.path);
 	_progress.fileIndex = _progress.fileIndex.value_or(0) + 1;
 	_progress.fileName = name;
 	report(true);
@@ -574,10 +597,14 @@ SdlClipTransfer::Outcome SdlClipTransfer::download(int parent, const std::string
 	if (close(output.release()) != 0)
 		return discard(destinationFailure("closing a file"));
 
-	for (unsigned attempt = 1; attempt <= (unique ? maxNameAttempts : 1); attempt++)
+	/* Cancelled during the last read, or before an empty file. */
+	if (_cancelled)
+		return discard({ SdlClipPhase::Cancelled, SdlClipFailure::None });
+
+	for (unsigned attempt = 1; attempt <= maxNameAttempts; attempt++)
 	{
 		const auto local = candidateName(name, attempt, false);
-		if (unique && takenByList(local, attempt))
+		if (takenByList(folder, local, attempt))
 			continue;
 		if (renameatx_np(parent, temporary, parent, local.c_str(), RENAME_EXCL) == 0)
 			return { SdlClipPhase::Copying, SdlClipFailure::None };
@@ -589,29 +616,16 @@ SdlClipTransfer::Outcome SdlClipTransfer::download(int parent, const std::string
 
 SdlClipTransfer::Outcome SdlClipTransfer::copyEntry(const SdlClipFile& file)
 {
-	const auto components = split(file.path);
-	if (components.size() == 1)
-	{
-		if (file.directory)
-		{
-			Descriptor directory(topLevelDirectory(components.front(), true));
-			if (directory.get() < 0)
-				return destinationFailure("creating a folder");
-			return { SdlClipPhase::Copying, SdlClipFailure::None };
-		}
-		return download(_destination, components.front(), file, true);
-	}
-
-	Descriptor parent(parentDirectory(components));
+	Descriptor parent(parentFolder(file.path));
 	if (parent.get() < 0)
 		return destinationFailure("creating a folder");
-	if (file.directory)
-	{
-		if ((mkdirat(parent.get(), components.back().c_str(), 0777) != 0) && (errno != EEXIST))
-			return destinationFailure("creating a folder");
-		return { SdlClipPhase::Copying, SdlClipFailure::None };
-	}
-	return download(parent.get(), components.back(), file, true);
+	if (!file.directory)
+		return download(parent.get(), file);
+
+	Descriptor folder(openFolder(parent.get(), file.path));
+	if (folder.get() < 0)
+		return destinationFailure("creating a folder");
+	return { SdlClipPhase::Copying, SdlClipFailure::None };
 }
 
 SdlClipProgress SdlClipTransfer::run()

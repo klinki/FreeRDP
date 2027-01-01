@@ -29,7 +29,6 @@ WINPR_PRAGMA_DIAG_IGNORED_UNUSED_MACRO
 WINPR_PRAGMA_DIAG_POP
 
 #include <errno.h>
-#include <sys/stat.h>
 
 #include <winpr/wtypes.h>
 
@@ -72,14 +71,22 @@ struct synthetic_file
 
 void free_synthetic_file(struct synthetic_file* file);
 
-static struct synthetic_file* make_synthetic_file(const WCHAR* local_name, const WCHAR* remote_name,
-                                                  const WIN32_FIND_DATAW* fd)
+static struct synthetic_file* make_synthetic_file(const WCHAR* local_name, const WCHAR* remote_name)
 {
 	struct synthetic_file* file = nullptr;
+	WIN32_FIND_DATAW fd = WINPR_C_ARRAY_INIT;
+	HANDLE hFind = nullptr;
 
 	WINPR_ASSERT(local_name);
 	WINPR_ASSERT(remote_name);
-	WINPR_ASSERT(fd);
+
+	hFind = FindFirstFileW(local_name, &fd);
+	if (INVALID_HANDLE_VALUE == hFind)
+	{
+		WLog_ERR(TAG, "FindFirstFile failed (%" PRIu32 ")", GetLastError());
+		return nullptr;
+	}
+	FindClose(hFind);
 
 	file = calloc(1, sizeof(*file));
 	if (!file)
@@ -101,12 +108,12 @@ static struct synthetic_file* make_synthetic_file(const WCHAR* local_name, const
 			goto fail;
 	}
 
-	file->dwFileAttributes = fd->dwFileAttributes;
-	file->ftCreationTime = fd->ftCreationTime;
-	file->ftLastWriteTime = fd->ftLastWriteTime;
-	file->ftLastAccessTime = fd->ftLastAccessTime;
-	file->nFileSizeHigh = fd->nFileSizeHigh;
-	file->nFileSizeLow = fd->nFileSizeLow;
+	file->dwFileAttributes = fd.dwFileAttributes;
+	file->ftCreationTime = fd.ftCreationTime;
+	file->ftLastWriteTime = fd.ftLastWriteTime;
+	file->ftLastAccessTime = fd.ftLastAccessTime;
+	file->nFileSizeHigh = fd.nFileSizeHigh;
+	file->nFileSizeLow = fd.nFileSizeLow;
 
 	return file;
 fail:
@@ -188,17 +195,7 @@ static WCHAR* concat_file_name(const WCHAR* dir, const WCHAR* file)
 }
 
 static BOOL add_file_to_list(wClipboard* clipboard, size_t recursionDepth, const WCHAR* local_name,
-                             const WCHAR* remote_name, const WIN32_FIND_DATAW* pFileData,
-                             wArrayList* files);
-
-static BOOL is_symbolic_link(const WCHAR* name)
-{
-	struct stat info = WINPR_C_ARRAY_INIT;
-	char* path = ConvertWCharToUtf8Alloc(name, nullptr);
-	const BOOL link = path && (lstat(path, &info) == 0) && S_ISLNK(info.st_mode);
-	free(path);
-	return link;
-}
+                             const WCHAR* remote_name, wArrayList* files);
 
 static BOOL add_directory_entry_to_list(wClipboard* clipboard, size_t recursionDepth,
                                         const WCHAR* local_dir_name, const WCHAR* remote_dir_name,
@@ -225,31 +222,16 @@ static BOOL add_directory_entry_to_list(wClipboard* clipboard, size_t recursionD
 	if ((_wcscmp(pFileData->cFileName, dot) == 0) || (_wcscmp(pFileData->cFileName, dotdot) == 0))
 		return TRUE;
 
-	local_name = concat_file_name(local_dir_name, pFileData->cFileName);
-	if (!local_name)
-		return FALSE;
-
-	/* A link inside a copied folder may lead out of it, or back into it. The client file list
-	 * (client_cliprdr_file.c) skips the same entries: both lists must match by index. */
-	if (is_symbolic_link(local_name))
-	{
-		free(local_name);
-		return TRUE;
-	}
-
 	remote_base_name = convert_local_name_component_to_remote(clipboard, pFileData->cFileName);
 
 	if (!remote_base_name)
-	{
-		free(local_name);
 		return FALSE;
-	}
 
+	local_name = concat_file_name(local_dir_name, pFileData->cFileName);
 	remote_name = concat_file_name(remote_dir_name, remote_base_name);
 
-	if (remote_name)
-		result = add_file_to_list(clipboard, recursionDepth, local_name, remote_name, pFileData,
-		                          files);
+	if (local_name && remote_name)
+		result = add_file_to_list(clipboard, recursionDepth, local_name, remote_name, files);
 
 	free(remote_base_name);
 	free(remote_name);
@@ -342,8 +324,7 @@ static BOOL add_directory_contents_to_list(wClipboard* clipboard, size_t recursi
 }
 
 BOOL add_file_to_list(wClipboard* clipboard, size_t recursionDepth, const WCHAR* local_name,
-                      const WCHAR* remote_name, const WIN32_FIND_DATAW* pFileData,
-                      wArrayList* files)
+                      const WCHAR* remote_name, wArrayList* files)
 {
 	struct synthetic_file* file = nullptr;
 
@@ -352,7 +333,7 @@ BOOL add_file_to_list(wClipboard* clipboard, size_t recursionDepth, const WCHAR*
 	WINPR_ASSERT(remote_name);
 	WINPR_ASSERT(files);
 
-	file = make_synthetic_file(local_name, remote_name, pFileData);
+	file = make_synthetic_file(local_name, remote_name);
 
 	if (!file)
 		return FALSE;
@@ -415,16 +396,7 @@ static BOOL process_file_name(wClipboard* clipboard, const WCHAR* local_name, wA
 	if (!remote_name)
 		return FALSE;
 
-	/* This searches the whole parent folder, so do it for the selected files only. */
-	WIN32_FIND_DATAW fd = WINPR_C_ARRAY_INIT;
-	HANDLE hFind = FindFirstFileW(local_name, &fd);
-	if (hFind == INVALID_HANDLE_VALUE)
-		WLog_ERR(TAG, "FindFirstFile failed (%" PRIu32 ")", GetLastError());
-	else
-	{
-		FindClose(hFind);
-		result = add_file_to_list(clipboard, 0, local_name, remote_name, &fd, files);
-	}
+	result = add_file_to_list(clipboard, 0, local_name, remote_name, files);
 	free(remote_name);
 	return result;
 }

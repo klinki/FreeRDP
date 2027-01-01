@@ -194,6 +194,7 @@ static void testSameNames()
 	CHECK(readFile(root + "/Report (3).pdf") == "two");
 	CHECK(readFile(root + "/report (2).pdf") == "own");
 	CHECK(readFile(root + "/Report (4).pdf") == "six");
+	removeTree(root);
 }
 
 static void testTransfer()
@@ -404,28 +405,95 @@ static void testSelection()
 	CHECK(list.select({ 2 })->totalBytes.has_value());
 }
 
-static void testFolderUris()
+/* Entries of one folder share names. Only a case-sensitive folder can look like this. */
+static void testNestedNames()
 {
-	const auto trim = [](std::string text)
+	const auto root = makeTemporaryDirectory();
+	const FILEDESCRIPTORW files[] = { descriptor("Dir", true),
+		                              descriptor("Dir\\a", false, 3),
+		                              descriptor("Dir\\a", false, 3),
+		                              descriptor("Dir\\a (2)", false, 3),
+		                              descriptor("Dir\\a", true),
+		                              descriptor("Dir\\a\\in.txt", false, 3),
+		                              descriptor("a", false, 3) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+	CHECK(list.hasSameNames());
+
+	FakeSource source;
+	source.contents[1] = "one";
+	source.contents[2] = "two";
+	source.contents[3] = "own";
+	source.contents[5] = "sub";
+	source.contents[6] = "top";
+	std::atomic<bool> cancelled{ false };
+	SdlClipTransfer transfer(list, SdlClipTransfer::openDestination(root), source,
+	                         [](const SdlClipProgress&) {}, cancelled);
+	CHECK(transfer.run().phase == SdlClipPhase::Finished);
+	CHECK(readFile(root + "/Dir/a") == "one");
+	CHECK(readFile(root + "/Dir/a (3)") == "two");
+	CHECK(readFile(root + "/Dir/a (2)") == "own");
+	CHECK(readFile(root + "/Dir/a (4)/in.txt") == "sub");
+	CHECK(readFile(root + "/a") == "top");
+	removeTree(root);
+}
+
+/* A program may list what is in a folder without the folder. */
+static void testImpliedFolders()
+{
+	const FILEDESCRIPTORW files[] = { descriptor("implied\\a", false, 3),
+		                              descriptor("implied\\b\\c", false, 3),
+		                              descriptor("listed", true),
+		                              descriptor("listed\\d", false, 3),
+		                              descriptor("e", false, 3) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+	CHECK(list.topLevelCount == 3 && list.fileCount == 4);
+	CHECK(!list.hasSameNames());
+
+	const FILEDESCRIPTORW same[] = { descriptor("Report.pdf", false, 3),
+		                             descriptor("report.PDF", false, 3) };
+	CHECK(SdlClipFileList::fromDescriptors(same, ARRAYSIZE(same), list));
+	CHECK(list.hasSameNames());
+}
+
+/* Cancel during the last read must not leave the file behind. */
+static void testCancelDuringLastRead()
+{
+	const auto root = makeTemporaryDirectory();
+	const FILEDESCRIPTORW files[] = { descriptor("a", false, 3) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+
+	std::atomic<bool> cancelled{ false };
+	struct CancellingSource : FakeSource
 	{
-		text.resize(sdlTrimFolderUris(text.data(), text.size()));
-		return text;
-	};
-	CHECK(trim("file:///a/Folder%20b/\r\nfile:///a/c.txt\r\n") ==
-	      "file:///a/Folder%20b\r\nfile:///a/c.txt\r\n");
-	CHECK(trim("file:///a/b/") == "file:///a/b");
-	CHECK(trim("file:///\r\n") == "file:///\r\n");
-	CHECK(trim("/\n").size() <= 2);
-	CHECK(trim("").empty());
+		std::atomic<bool>* cancelled = nullptr;
+		Status read(std::uint32_t listIndex, std::uint64_t offset, std::uint32_t length,
+		            std::vector<std::uint8_t>& data) override
+		{
+			*cancelled = true;
+			return FakeSource::read(listIndex, offset, length, data);
+		}
+	} source;
+	source.contents[0] = "abc";
+	source.cancelled = &cancelled;
+	SdlClipTransfer transfer(list, SdlClipTransfer::openDestination(root), source,
+	                         [](const SdlClipProgress&) {}, cancelled);
+	CHECK(transfer.run().phase == SdlClipPhase::Cancelled);
+	CHECK(access((root + "/a").c_str(), F_OK) != 0);
+	CHECK(rmdir(root.c_str()) == 0); /* nothing is left */
 }
 
 int main()
 {
-	testFolderUris();
 	testFileList();
 	testSingleFile();
 	testSelection();
 	testSameNames();
+	testNestedNames();
+	testImpliedFolders();
+	testCancelDuringLastRead();
 	testTransfer();
 	testCancelAndFailure();
 	testDestination();

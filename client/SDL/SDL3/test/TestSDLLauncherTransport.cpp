@@ -640,6 +640,56 @@ namespace
 		        "The end of a transfer was lost");
 		require(received < 2 * updates, "The fixture never built a backlog");
 	}
+	void clipboardListingBacklog()
+	{
+		Connection c;
+		c.command("start", ",\"arguments\":[],\"displaySelections\":[],\"clipboardTransfers\":true");
+		eventually([&] { return c.bridge->clipboardTransfersEnabled(); },
+		           "Clipboard transfer option not applied");
+		const std::string detail(1000, 'x');
+		for (size_t x = 0; x < 2000; x++) // fills the socket and the queue
+			c.bridge->state(detail.c_str());
+
+		SdlClipFileList list;
+		for (size_t x = 0; x < 4096; x++)
+		{
+			SdlClipFile file;
+			file.path = std::to_string(x);
+			file.size = x;
+			list.files.push_back(file);
+		}
+		list.topLevelCount = list.fileCount = list.files.size();
+		require(c.bridge->sendClipboardFiles(9, &list, false), "Offer refused");
+		require(c.bridge->sendClipboardListing("h1", list), "Listing refused");
+		require(c.bridge->sendClipboardListingFailure("h2", SdlClipFailure::Busy),
+		        "Listing failure refused");
+		require(c.bridge->sendClipboardFiles(0, nullptr, false), "Withdrawal refused");
+
+		size_t states = 0;
+		size_t entries = 0;
+		std::string failure;
+		double offer = -1;
+		while (entries < list.files.size() || failure.empty() || offer != 0)
+		{
+			const auto event = c.next();
+			const auto type = getString(event.get(), "type");
+			if (type == "state")
+				states++;
+			else if (type == "clipboard_files")
+				offer = getNumber(event.get(), "clipboardOffer");
+			else if (getString(event.get(), "requestId") == "h2")
+				failure = getString(event.get(), "clipboardFailure");
+			else
+			{
+				require(type == "clipboard_listing" &&
+				            getNumber(event.get(), "clipboardEntryOffset") == entries,
+				        "Listing out of order");
+				entries += WINPR_JSON_GetArraySize(
+				    WINPR_JSON_GetObjectItemCaseSensitive(event.get(), "clipboardEntries"));
+			}
+		}
+		require(states < 2000, "The fixture never built a backlog");
+	}
 	void clipboardHolds()
 	{
 		{
@@ -1082,6 +1132,7 @@ int main()
 		windowGeometryReporting();
 		clipboardTransfers();
 		clipboardProgressBacklog();
+		clipboardListingBacklog();
 		clipboardHolds();
 	}
 	catch (const std::exception& e)

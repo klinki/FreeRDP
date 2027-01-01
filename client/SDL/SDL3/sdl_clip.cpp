@@ -36,7 +36,6 @@
 #include "sdl_context.hpp"
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
 #include <thread>
-#include <sys/stat.h>
 #include "sdl_launcher.hpp"
 #endif
 
@@ -757,6 +756,14 @@ std::optional<std::string> sdlClip::remoteFilesOnPasteboard()
 	return SdlLauncher::active() ? SdlLauncher::pasteboardRemoteFiles() : std::nullopt;
 }
 
+/* The receiver sees the new generation first and then asks for its time. */
+void sdlClip::setOfferGeneration()
+{
+	const auto generation = _file_offer.generation();
+	_offer_history.changed(generation, SdlFileOffer::Clock::now());
+	_offer_generation = generation;
+}
+
 void sdlClip::withdrawOffer()
 {
 	_offer_list.reset();
@@ -783,10 +790,10 @@ void sdlClip::publishOffer(const SdlClipFileList* list, bool inFinder, std::uint
 		std::ignore = bridge->sendClipboardFiles(generation, list, inFinder);
 }
 
-/* Listing files blocks the session window: the limit takes about half a second on an internal
- * disk. WinPR lists them a second time, so the time is half of what is acceptable. */
+/* Listing files blocks the session window. The number takes about half a second on an internal
+ * disk, the time is for slower ones. */
 static constexpr size_t localFileLimit = 50000;
-static constexpr UINT32 localFileMilliseconds = 2500;
+static constexpr UINT32 localFileMilliseconds = 5000;
 
 static void reportUploads(const SdlClipUpload::Reports& reports)
 {
@@ -798,16 +805,38 @@ static void reportUploads(const SdlClipUpload::Reports& reports)
 	}
 }
 
-bool sdlClip::localFilesRefused(bool listed)
+std::shared_ptr<BYTE> sdlClip::listLocalFiles(const char* uris, size_t size, uint32_t& len)
 {
-	std::scoped_lock lock(_upload_lock);
-	if (!listed)
-		return _upload.refused();
-
-	char name[MAX_PATH * 3] = {};
-	auto failure = SdlClipFailure::None;
-	switch (cliprdr_file_context_get_local_files_error(_file, name, sizeof(name)))
 	{
+		std::scoped_lock lock(_upload_lock);
+		if (_upload.refused())
+			return {};
+	}
+
+	/* Without our locks: the channel thread answers reads of the files meanwhile, and its
+	 * callbacks take them. */
+	char name[MAX_PATH * 4] = {};
+	FILEDESCRIPTORW* descriptors = nullptr;
+	UINT32 count = 0;
+	auto failure = SdlClipFailure::None;
+	switch (cliprdr_file_context_list_local_files(_file, uris, size, localFileLimit,
+	                                              localFileMilliseconds, &descriptors, &count, name,
+	                                              sizeof(name)))
+	{
+		case CLIPRDR_LOCAL_FILES_OK:
+		{
+			std::unique_ptr<FILEDESCRIPTORW, decltype(&free)> owned(descriptors, free);
+			BYTE* data = nullptr;
+			UINT32 dataSize = 0;
+			if (cliprdr_serialize_file_list_ex(cliprdr_file_context_remote_get_flags(_file),
+			                                   descriptors, count, &data, &dataSize))
+			{
+				free(data);
+				return {};
+			}
+			len = dataSize;
+			return std::shared_ptr<BYTE>(data, free);
+		}
 		case CLIPRDR_LOCAL_FILES_TOO_MANY:
 			failure = SdlClipFailure::TooManyFiles;
 			break;
@@ -817,14 +846,22 @@ bool sdlClip::localFilesRefused(bool listed)
 		case CLIPRDR_LOCAL_FILES_INVALID_NAME:
 			failure = SdlClipFailure::InvalidName;
 			break;
-		case CLIPRDR_LOCAL_FILES_OK:
+		case CLIPRDR_LOCAL_FILES_PATH_TOO_LONG:
+			failure = SdlClipFailure::PathTooLong;
+			break;
+		case CLIPRDR_LOCAL_FILES_UNREADABLE:
+			failure = SdlClipFailure::Unreadable;
+			break;
+		case CLIPRDR_LOCAL_FILES_FAILED:
 		default:
-			return false;
+			WLog_Print(_log, WLOG_WARN, "could not list the copied local files");
+			return {};
 	}
 	WLog_Print(_log, WLOG_WARN, "copied local files are not available to the server: %s",
 	           sdlClipFailureName(failure));
+	std::scoped_lock lock(_upload_lock);
 	reportUploads(_upload.refuse(failure, name));
-	return true;
+	return {};
 }
 
 /* The server has no cancel message. It gives up the copy when a read fails. */
@@ -861,12 +898,7 @@ void sdlClip::localFileRead(void* userdata, const CLIPRDR_LOCAL_FILE_READ* read)
 			return;
 		std::vector<std::uint64_t> sizes(read->count);
 		for (size_t x = 0; x < sizes.size(); x++)
-		{
-			struct stat info = {};
-			const auto name = cliprdr_file_context_get_local_path(clip->_file, read->clipDataId, x);
-			if (name && (stat(name, &info) == 0) && S_ISREG(info.st_mode) && (info.st_size > 0))
-				sizes[x] = static_cast<std::uint64_t>(info.st_size);
-		}
+			sizes[x] = cliprdr_file_context_get_local_size(clip->_file, read->clipDataId, x);
 		reportUploads(clip->_upload.begin(read->clipDataId, sizes, now));
 	}
 	const std::string name = path;
@@ -937,8 +969,6 @@ bool sdlClip::init(CliprdrClientContext* clip)
 	cliprdr_file_context_set_local_read_callbacks(_file, _transfers ? localFileAllowed : nullptr,
 	                                              _transfers ? localFileRead : nullptr,
 	                                              _transfers ? localFilesUnlocked : nullptr, this);
-	cliprdr_file_context_set_local_file_limits(_file, _transfers ? localFileLimit : 0,
-	                                           localFileMilliseconds);
 #endif
 	clip->custom = this;
 	_ctx->MonitorReady = sdlClip::MonitorReady;
@@ -1126,7 +1156,8 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 			const bool haveList =
 			    !descriptors.empty() &&
 			    SdlClipFileList::parse(descriptors.data(), descriptors.size(), list);
-			finder = haveList && list.smallEnoughForFinder();
+			/* Finder would get one file for all those with the same name. */
+			finder = haveList && list.smallEnoughForFinder() && !list.hasSameNames();
 #endif
 			const bool offered =
 			    finder && !descriptors.empty() &&
@@ -1393,7 +1424,7 @@ void sdlClip::clearServerFormats()
 			_file_offer.replace();
 			_current_mimetypes.clear();
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
-			_offer_generation = _file_offer.generation();
+			setOfferGeneration();
 			withdrawOffer();
 #endif
 		}
@@ -1642,13 +1673,9 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 	{
 		clipboard->_file_offer.replace(nativeFileId);
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
-		clipboard->_offer_generation = clipboard->_file_offer.generation();
+		clipboard->setOfferGeneration();
 #endif
 	}
-#if defined(WITH_SDL_LAUNCHER_BRIDGE)
-	if (clipboard->_transfers)
-		clipboard->_offer_history.changed(clipboard->_offer_generation, SdlFileOffer::Clock::now());
-#endif
 	clipboard->_current_mimetypes.emplace_back(clipboard->_mime_uuid.c_str());
 
 	auto& mime = clipboard->_current_mimetypes;
@@ -1807,11 +1834,6 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 			break;
 	}
 
-#if defined(WITH_SDL_LAUNCHER_BRIDGE)
-	if (_transfers && (formatId == fileFormatId) && localFilesRefused(false))
-		return {};
-#endif
-
 	std::shared_ptr<BYTE> data;
 	for (const auto& candidate : candidates)
 	{
@@ -1830,7 +1852,7 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 		if ((formatId == fileFormatId) && remoteFilesOnPasteboard())
 			return {}; /* they arrived just now */
 		if (_transfers && (formatId == fileFormatId))
-			size = sdlTrimFolderUris(static_cast<char*>(sdldata.get()), size);
+			return listLocalFiles(static_cast<const char*>(sdldata.get()), size, len);
 #endif
 
 		ClipboardLockGuard systemlock(_system);
@@ -1840,13 +1862,7 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 		{
 			auto bdata = static_cast<const char*>(sdldata.get());
 			if (!cliprdr_file_context_update_client_data(_file, bdata, size))
-			{
-#if defined(WITH_SDL_LAUNCHER_BRIDGE)
-				if (_transfers && localFilesRefused(true))
-					return {};
-#endif
 				continue;
-			}
 		}
 
 		UINT32 storeId = formatId;

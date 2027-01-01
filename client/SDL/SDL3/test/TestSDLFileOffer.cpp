@@ -136,6 +136,9 @@ int main()
 	check(offer.expire(t0 + SdlFileOffer::replyLimit));
 	check(!offer.pending() && !offer.waiting() && offer.data().empty());
 	check(!offer.expire(t0 + SdlFileOffer::replyLimit));
+	// Its reply may still come, and must not answer the next request.
+	check(offer.lateReplyOutstanding(t0 + SdlFileOffer::replyLimit));
+	check(!offer.lateReplyOutstanding(t0 + SdlFileOffer::replyLimit + SdlFileOffer::lateReplyLimit));
 
 	// When a newer offer is waiting, only the slot is freed.
 	offer.replace(113);
@@ -157,5 +160,10 @@ int main()
 	// Only the first change after the offer counts.
 	history.changed(9, t0 + std::chrono::seconds(20));
 	check(!history.lockUncertain(5, t0 + std::chrono::seconds(1)));
+	// A lock stays uncertain when the change that made it so is no longer remembered.
+	check(history.lockUncertain(7, t0 + std::chrono::milliseconds(19500)));
+	for (std::uint64_t x = 0; x < SdlOfferHistory::limit + 2; x++)
+		history.changed(10 + x, t0 + std::chrono::minutes(1));
+	check(history.lockUncertain(7, t0 + std::chrono::milliseconds(19500)));
 	return EXIT_SUCCESS;
 }

@@ -266,7 +266,8 @@ performed by these methods. Packet success is not proof of visual recovery.
 ## Clipboard files
 
 Everything in this section, except how remote files of other sessions are treated,
-applies only when the launcher sets `start.clipboardTransfers`. Without it, and without a launcher, the client neither
+applies only when the launcher sets `start.clipboardTransfers`. One correction applies in any
+case: a local file name with a percent sign is decoded once, not twice. Without the option, and without a launcher, the client neither
 advertises `CB_CAN_LOCK_CLIPDATA` nor defers file offers: it reads the descriptors
 synchronously and puts every file offer on the pasteboard.
 
@@ -277,10 +278,11 @@ clipboard open, so a refused one is repeated up to four times within four second
 unless the remote clipboard changes. A failed descriptor response is not retried
 through the URI-list aliases. Clipboard format-data replies are untagged: a superseded
 request keeps the wire slot until its reply is drained, and new offers never
-reuse its data. A reply that has not arrived 30 seconds after its request timed
-out no longer holds the slot, and a descriptor request without any reply is given up
-after 120 seconds together with its offer, so a peer that never replies cannot disable
-the clipboard for the rest of the session. The window never waits on that request.
+reuse its data. A descriptor request without any reply is given up after 120 seconds
+together with its offer. A reply that has not arrived 30 seconds after its request was given
+up no longer holds the slot, so a peer that never replies cannot disable the clipboard for the
+rest of the session. A reply that is later still can be taken for that of a newer request: the
+protocol gives no way to tell. The window never waits on a descriptor request.
 
 Finder reads pasteboard files synchronously: a paste blocks the session window
 until every byte has arrived.
@@ -288,23 +290,34 @@ until every byte has arrived.
 A Finder paste also locks the remote clipboard data when both sides support it;
 Windows refuses file reads without the lock once locking is negotiated. Mac
 files pasted in Windows stay readable after a later Mac copy for as long as
-Windows holds its lock on them. Folders copied on the Mac are offered without the
-trailing `/` of their file URLs, which otherwise makes the folder lookup fail. Symbolic
-links inside a copied folder are skipped, and their number is logged at INFO: they may
-lead out of the folder or back into it. A link that was copied itself stands for its
-target. If the server asks for other files while it still locks the previous list, the
-request is refused.
+Windows holds its lock on them.
+
+The client lists files copied on the Mac itself, once, with
+`cliprdr_file_context_list_local_files`. The descriptors for the server, the later reads and
+the progress reports all come from that list, so an index always means the same file. Without
+the option, WinPR and the client each read the folders, as in other FreeRDP clients. Symbolic
+links inside a copied folder are skipped, and their number is logged at INFO: they may lead
+out of the folder or back into it. So are pipes, devices, and the file in which macOS keeps a
+custom folder icon. A link that was copied itself stands for its target.
+
+Reads open a file without following a link that took its place, or that of a folder around it,
+after the listing. A read that continues a file fails when another file has its name by then.
+While the server still reads files of a list, another request for the same copy gets the same
+list, also when the folder changed meanwhile, and a request for other files under the same
+lock is refused. The server counts as reading until it has read every file to its end, or for
+two minutes after its last read, because it does not announce the end of a paste.
 
 ### Receiving files through the launcher
 
 A client advertising `clipboard_transfer_v1` accepts the optional boolean
 `start.clipboardTransfers`. When true, only offers of at most 256 entries and
-16 MiB whose file sizes are all known go to the pasteboard. Larger offers are
-announced to the launcher instead, which can receive them into a folder.
+16 MiB whose file sizes are all known go to the pasteboard, and only when no two entries have
+the same path apart from upper and lower case, because Finder would get one file for both.
+Other offers are announced to the launcher instead, which can receive them into a folder.
 
 Each remote clipboard change produces a `clipboard_files` event. A file offer
 carries a positive `clipboardOffer` identifier, `clipboardItems` (top-level
-items), `fileCount` (regular files), `totalBytes` when every size is known, and
+items, including folders the server only names in the path of a file), `fileCount` (regular files), `totalBytes` when every size is known, and
 `clipboardInFinder`, which tells whether Finder paste can also read it. When the
 remote clipboard no longer holds files, `clipboardOffer` is 0 and the other
 fields are absent. File names are never part of this event.
@@ -344,7 +357,7 @@ files. Each
 file range waits up to 120 seconds, which leaves time for an online-only file to
 download on the server. The worker never follows symbolic links or overwrites:
 names that already exist get a suffix as in Windows (`Report (2).pdf`), but never the name
-of another copied file.
+of another copied file in the same folder.
 Each file is written under a hidden temporary name and renamed into place
 without replacement once complete, with its remote modification time.
 Cancellation, failure or disconnect removes the incomplete file and keeps the
@@ -376,8 +389,10 @@ event arrives. Within a paste Windows leaves well under a second between two rea
 
 Files that cannot be pasted are not offered to the server, and one `clipboard_upload` event
 with the phase `failed` gives the reason in `failure`: `tooManyFiles` for more than 50,000
-files and folders, `tooSlow` when listing them took too long (about 5 seconds), and
-`invalidName` for a name Windows does not allow, which `fileName` holds without its folder.
+files and folders, `tooSlow` when listing them took longer than 5 seconds, `invalidName` for a
+name Windows does not allow, `pathTooLong` for a path of 260 characters or more, counted from
+the copied item, and `unreadable` for a file or folder the client cannot read. With the last
+three, `fileName` holds its name without its folder.
 The server asks for the list several times. The client refuses without listing the files
 again until something is copied on the Mac.
 
@@ -407,6 +422,9 @@ It answers with one or more `clipboard_listing` events with the same `requestId`
 | `clipboardEntries` | At most 256 objects with `path` ('/' separated and relative), `directory`, and `size` and `modified` (Unix seconds) when known |
 | `clipboardFailure` | Instead of the other fields: `sourceChanged` for an outdated offer, `busy` for a hold that exists or more than 8 holds, `unavailable` otherwise, including offers of more than 4096 entries |
 
+A listing, its failure and `clipboard_files` events are delivered also when a launcher that reads
+slowly has many other events waiting. Only the newest `clipboard_files` event is then kept.
+
 `clipboard_receive` with `clipboardHold` and `clipboardEntry`, the index of a regular
 file in the listing, instead of `clipboardOffer` receives that one file under its base
 name into `clipboardDestination`. Progress, cancellation, failures and the limit of one
@@ -435,7 +453,7 @@ server, because that would download the files. These rules apply with and withou
 
 `TestSDLClipTransfer` covers name validation, the Finder size limit, collisions,
 nested folders, cancellation, failures and destination checks with a simulated
-server. `TestClientClipboardFiles` compares the lists of local files that WinPR and the
-client build, and `TestSDLFileOffer` covers reply limits and uncertain locks.
+server. `TestClientClipboardFiles` covers the list of local files, its limits and
+what happens when files change after it was made, and `TestSDLFileOffer` covers reply limits and uncertain locks.
 `TestSDLLauncherTransport` covers the opt-in, malformed commands and the
 event formats.

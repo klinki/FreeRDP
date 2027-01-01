@@ -170,31 +170,49 @@ extern "C"
 	    CliprdrFileContext* file, cliprdr_local_file_allow_fn allow, cliprdr_local_file_read_fn read,
 	    cliprdr_local_files_unlocked_fn unlocked, void* userdata);
 
-	/** Why \b cliprdr_file_context_update_client_data refused the files. */
+	/** Why \b cliprdr_file_context_list_local_files refused the files. */
 	typedef enum
 	{
 		CLIPRDR_LOCAL_FILES_OK,
+		CLIPRDR_LOCAL_FILES_FAILED,
 		CLIPRDR_LOCAL_FILES_TOO_MANY,
 		CLIPRDR_LOCAL_FILES_TOO_SLOW,
-		CLIPRDR_LOCAL_FILES_INVALID_NAME /* not allowed on Windows */
+		CLIPRDR_LOCAL_FILES_UNREADABLE,
+		CLIPRDR_LOCAL_FILES_INVALID_NAME, /* not allowed on Windows */
+		CLIPRDR_LOCAL_FILES_PATH_TOO_LONG /* for a file list entry */
 	} CLIPRDR_LOCAL_FILES_ERROR;
 
-	/** Limits the listing of local files for the server, including what is inside folders, and
-	 * refuses names Windows does not allow. 0 entries turns this off, which is the default.
-	 * The time is checked between files, and WinPR lists the files once more afterwards. */
-	FREERDP_API void cliprdr_file_context_set_local_file_limits(CliprdrFileContext* file,
-	                                                            size_t maxEntries,
-	                                                            UINT32 maxMilliseconds);
-
-	/** The reason of the last refusal, and for a refused name that name without its folder. */
+	/** Lists local files for the server, with everything inside folders.
+	 *
+	 * An alternative to \b cliprdr_file_context_update_client_data and a conversion by WinPR,
+	 * which read the folders twice. The list returned here is the one later reads refer to, so an
+	 * index always means the same file. Links inside folders are left out, and reads do not
+	 * follow links that replaced something later. While the server still reads files of the same
+	 * URI list under the same lock, it gets the list it already has.
+	 *
+	 * \param uris a text/uri-list
+	 * \param maxEntries the limit for files and folders, 0 for none
+	 * \param maxMilliseconds the limit for the time, checked between files, 0 for none
+	 * \param descriptors the list, to be freed by the caller
+	 * \param name receives the name of the refused file without its folder, or an empty string
+	 *
+	 * After a refusal the previous list stays. Not implemented on Windows
+	 * (CLIPRDR_LOCAL_FILES_FAILED). */
 	WINPR_ATTR_NODISCARD
-	FREERDP_API CLIPRDR_LOCAL_FILES_ERROR cliprdr_file_context_get_local_files_error(
-	    CliprdrFileContext* file, char* name, size_t size);
+	FREERDP_API CLIPRDR_LOCAL_FILES_ERROR cliprdr_file_context_list_local_files(
+	    CliprdrFileContext* file, const char* uris, size_t size, size_t maxEntries,
+	    UINT32 maxMilliseconds, FILEDESCRIPTORW** descriptors, UINT32* count, char* name,
+	    size_t nameSize);
 
 	/** The path of an announced local file or folder. Only valid within a read callback. */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* cliprdr_file_context_get_local_path(CliprdrFileContext* file,
 	                                                            UINT32 clipDataId, size_t index);
+
+	/** The size of a listed local file when it was listed, 0 for a folder. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API UINT64 cliprdr_file_context_get_local_size(CliprdrFileContext* file,
+	                                                       UINT32 clipDataId, size_t index);
 
 	/** Advertises clipboard data locking and allows cliprdr_file_context_lock_remote_data. Off
 	 * by default; call it before the client capabilities are sent. Only builds with native

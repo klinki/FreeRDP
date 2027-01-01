@@ -186,7 +186,8 @@ class sdlClip
 	friend class SdlClipReceiver;
 	/* Stores and announces the file list of a published offer, unless superseded. */
 	void publishOffer(const SdlClipFileList* list, bool inFinder, std::uint64_t generation);
-	void withdrawOffer(); /* caller holds _lock */
+	void setOfferGeneration(); /* caller holds _lock */
+	void withdrawOffer();      /* caller holds _lock */
 	/* The hold ID of remote files on the macOS pasteboard, from any session. Main thread only. */
 	[[nodiscard]] static std::optional<std::string> remoteFilesOnPasteboard();
 	std::unique_ptr<SdlClipReceiver> _receiver;
@@ -200,7 +201,9 @@ class sdlClip
 	static BOOL localFileAllowed(void* userdata, UINT32 clipDataId, UINT32 listIndex, UINT64 offset);
 	void cancelUpload(const std::string& id);
 	/* Whether the copied files were refused. Reports a refusal by the last listing. */
-	[[nodiscard]] bool localFilesRefused(bool listed);
+	/* The file list for the server, in its wire format. Null when it gets none. */
+	[[nodiscard]] std::shared_ptr<BYTE> listLocalFiles(const char* uris, size_t size,
+	                                                   uint32_t& len);
 	static void localFileRead(void* userdata, const CLIPRDR_LOCAL_FILE_READ* read);
 	static void localFilesUnlocked(void* userdata, UINT32 clipDataId);
 	std::mutex _upload_lock;

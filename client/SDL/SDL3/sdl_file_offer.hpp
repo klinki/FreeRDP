@@ -18,8 +18,9 @@ class SdlFileOffer
 	using Clock = std::chrono::steady_clock;
 
 	/* A reply that never arrives must not block the clipboard for the rest of the
-	 * session. After this long the slot is treated as free again; a reply that still
-	 * arrives later is then dropped or, at worst, fails to parse as a file list. */
+	 * session. After this long the slot is treated as free again. A reply that arrives even
+	 * later is dropped, unless it is taken for the one to a newer request: replies carry
+	 * nothing that tells which request they belong to. */
 	static constexpr std::chrono::seconds lateReplyLimit{ 30 };
 
 	/* The same for the file list itself. Windows reads every copied folder before it
@@ -95,6 +96,7 @@ class SdlFileOffer
 		if (!_pending || (now - _askedAt < replyLimit))
 			return false;
 		finish(nullptr, 0);
+		expectLateReply(now);
 		return true;
 	}
 
@@ -136,7 +138,7 @@ class SdlFileOffer
 		_ready = true;
 	}
 
-	/* A synchronous request timed out before its reply arrived. */
+	/* A request was given up before its reply arrived. */
 	void expectLateReply(Clock::time_point now)
 	{
 		_lateSince = now;
@@ -195,13 +197,18 @@ class SdlOfferHistory
 		std::scoped_lock lock(_mutex);
 		_changes.emplace_back(generation, now);
 		if (_changes.size() > limit)
+		{
+			_forgotten = _changes.front().first;
 			_changes.pop_front();
+		}
 	}
 
 	/* Whether a lock sent at a time may have missed the files of an offer. */
 	[[nodiscard]] bool lockUncertain(std::uint64_t offer, Clock::time_point lockedAt) const
 	{
 		std::scoped_lock lock(_mutex);
+		if (_forgotten > offer)
+			return true; /* the time of the first change after the offer is not known anymore */
 		for (const auto& [generation, time] : _changes)
 		{
 			if (generation > offer)
@@ -210,8 +217,10 @@ class SdlOfferHistory
 		return false;
 	}
 
+	static constexpr std::size_t limit = 128; /* remembered changes */
+
   private:
-	static constexpr std::size_t limit = 64;
 	mutable std::mutex _mutex;
+	std::uint64_t _forgotten = 0;
 	std::deque<std::pair<std::uint64_t, Clock::time_point>> _changes;
 };

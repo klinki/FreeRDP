@@ -26,7 +26,10 @@
 #include <stdlib.h>
 #include <errno.h>
 #ifndef _WIN32
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #ifdef WITH_FUSE
@@ -153,6 +156,17 @@ typedef struct
 	FILE* fp;
 	INT64 size;
 	CliprdrFileContext* context;
+
+	/* Only for entries of cliprdr_file_context_list_local_files */
+	BOOL listed;
+	BOOL directory;
+	BOOL finished;   /* the server read it to its end */
+	size_t relative; /* where the name the server knows starts in name */
+	INT64 modified;  /* seconds since the Unix epoch */
+	UINT64 device;   /* identify the file the server started to read */
+	UINT64 inode;
+	UINT64 rootDevice; /* identify the copied folder it is in */
+	UINT64 rootInode;
 } CliprdrLocalFile;
 
 typedef struct
@@ -160,8 +174,9 @@ typedef struct
 	UINT32 lockId;
 	BOOL locked;
 	size_t count;
-	size_t skippedLinks;
-	BYTE hash[WINPR_SHA256_DIGEST_LENGTH]; /* of the URI list the files come from */
+	BYTE hash[WINPR_SHA256_DIGEST_LENGTH]; /* of the URI list, for listed files */
+	size_t unfinished;                     /* listed files the server did not read to the end */
+	UINT64 lastRead;                       /* tick count, 0 before the first read */
 	CliprdrLocalFile* files;
 	CliprdrFileContext* context;
 } CliprdrLocalStream;
@@ -227,11 +242,6 @@ struct cliprdr_file_context
 	cliprdr_local_file_read_fn local_read;
 	cliprdr_local_files_unlocked_fn local_unlocked;
 	void* local_userdata;
-	size_t local_max_entries; /* 0 for no limits */
-	UINT32 local_max_milliseconds;
-	UINT64 local_deadline;
-	CLIPRDR_LOCAL_FILES_ERROR local_error; /* guarded by the lock of local_streams */
-	char local_error_name[MAX_PATH * 3];
 	wLog* log;
 	void* clipboard;
 	CliprdrClientContext* context;
@@ -1878,6 +1888,91 @@ static CliprdrLocalFile* file_info_for_request(CliprdrFileContext* file, UINT32 
 	return nullptr;
 }
 
+#ifndef _WIN32
+/* Opens a listed file. Anything inside a copied folder, or that folder itself, may have become a
+ * link since, which could lead anywhere. Only the path of the copied item may contain links. */
+static FILE* open_listed_file(const CliprdrLocalFile* f)
+{
+	int fd = -1;
+	char* path = _strdup(f->name);
+	if (!path)
+		return nullptr;
+
+	char* next = strchr(&path[f->relative], '/');
+	if (next)
+		*next++ = '\0';
+	/* Not blocking: a pipe would wait for a writer. */
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | (next ? O_DIRECTORY : 0));
+	struct stat info = WINPR_C_ARRAY_INIT;
+	if (next && (fd >= 0) &&
+	    ((fstat(fd, &info) != 0) || ((UINT64)info.st_dev != f->rootDevice) ||
+	     ((UINT64)info.st_ino != f->rootInode)))
+	{
+		(void)close(fd);
+		fd = -1;
+		errno = ENOENT;
+	}
+	while (next && (fd >= 0))
+	{
+		char* component = next;
+		next = strchr(component, '/');
+		if (next)
+			*next++ = '\0';
+		const int child = openat(fd, component,
+		                         O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW |
+		                             (next ? O_DIRECTORY : 0));
+		const int error = errno;
+		(void)close(fd);
+		errno = error;
+		fd = child;
+	}
+	free(path);
+	if (fd < 0)
+		return nullptr;
+
+	if ((fstat(fd, &info) != 0) || !S_ISREG(info.st_mode))
+	{
+		(void)close(fd);
+		errno = EINVAL;
+		return nullptr;
+	}
+	FILE* fp = fdopen(fd, "rb");
+	if (!fp)
+		(void)close(fd);
+	return fp;
+}
+
+/* Each read opens the file again. Another file under the same name must not continue it. */
+static BOOL is_same_file(CliprdrFileContext* file, CliprdrLocalFile* f, UINT64 offset)
+{
+	struct stat info = WINPR_C_ARRAY_INIT;
+	if (fstat(fileno(f->fp), &info) != 0)
+		return FALSE;
+	const UINT64 device = (UINT64)info.st_dev;
+	const UINT64 inode = (UINT64)info.st_ino;
+	if (offset == 0)
+	{
+		f->device = device;
+		f->inode = inode;
+	}
+	if ((f->device == device) && (f->inode == inode))
+		return TRUE;
+	WLog_Print(file->log, WLOG_WARN, "a local file was replaced while the server read it");
+	return FALSE;
+}
+#endif
+
+static void note_listed_read(CliprdrLocalStream* stream, CliprdrLocalFile* f, UINT64 end)
+{
+	stream->lastRead = GetTickCount64();
+	if (!f->finished && (end >= (UINT64)f->size))
+	{
+		f->finished = TRUE;
+		if (stream->unfinished > 0)
+			stream->unfinished--;
+	}
+}
+
 static CliprdrLocalFile* file_for_request(CliprdrFileContext* file, UINT32 lockId, UINT32 listIndex)
 {
 	CliprdrLocalFile* f = file_info_for_request(file, lockId, listIndex);
@@ -1886,7 +1981,12 @@ static CliprdrLocalFile* file_for_request(CliprdrFileContext* file, UINT32 lockI
 		if (!f->fp)
 		{
 			const char* name = f->name;
-			f->fp = winpr_fopen(name, "rb");
+#ifndef _WIN32
+			if (f->listed)
+				f->fp = open_listed_file(f);
+			else
+#endif
+				f->fp = winpr_fopen(name, "rb");
 		}
 		if (!f->fp)
 		{
@@ -1954,7 +2054,8 @@ static UINT cliprdr_file_context_server_file_size_request(
 		else
 		{
 			const INT64 size = _ftelli64(rfile->fp);
-			rfile->size = size;
+			if (!rfile->listed)
+				rfile->size = size;
 			cliprdr_local_file_try_close(rfile, res, 0, 0);
 
 			res = cliprdr_file_context_send_contents_response(file, fileContentsRequest, &size,
@@ -1987,6 +2088,11 @@ static UINT cliprdr_file_context_server_file_range_request(
 	if (!rfile)
 		goto fail;
 
+#ifndef _WIN32
+	if (rfile->listed && !is_same_file(file, rfile, offset))
+		goto fail;
+#endif
+
 	if (_fseeki64(rfile->fp, WINPR_ASSERTING_INT_CAST(int64_t, offset), SEEK_SET) < 0)
 		goto fail;
 
@@ -2001,10 +2107,12 @@ static UINT cliprdr_file_context_server_file_range_request(
 		free(data);
 
 		cliprdr_local_file_try_close(rfile, rc, offset, fileContentsRequest->cbRequested);
+		CliprdrLocalStream* stream =
+		    HashTable_GetItemValue(file->local_streams, &fileContentsRequest->clipDataId);
+		if (stream && rfile->listed)
+			note_listed_read(stream, rfile, offset + r);
 		if (file->local_read && (rc == CHANNEL_RC_OK) && (r > 0))
 		{
-			const CliprdrLocalStream* stream =
-			    HashTable_GetItemValue(file->local_streams, &fileContentsRequest->clipDataId);
 			const CLIPRDR_LOCAL_FILE_READ read = { .clipDataId = fileContentsRequest->clipDataId,
 				                                   .listIndex = fileContentsRequest->listIndex,
 				                                   .count = stream ? stream->count : 0,
@@ -2705,46 +2813,6 @@ static void cliprdr_local_stream_free(void* obj)
 	free(stream);
 }
 
-static BOOL refuse_local_files(CliprdrFileContext* file, CLIPRDR_LOCAL_FILES_ERROR error)
-{
-	file->local_error = error;
-	return FALSE;
-}
-
-static BOOL check_local_time(CliprdrFileContext* file)
-{
-	if ((file->local_max_entries == 0) || (GetTickCount64() <= file->local_deadline))
-		return TRUE;
-	return refuse_local_files(file, CLIPRDR_LOCAL_FILES_TOO_SLOW);
-}
-
-static BOOL check_local_entry(CliprdrLocalStream* stream, const WCHAR* name)
-{
-	CliprdrFileContext* file = stream->context;
-	if (file->local_max_entries == 0)
-		return TRUE;
-	if (stream->count >= file->local_max_entries)
-		return refuse_local_files(file, CLIPRDR_LOCAL_FILES_TOO_MANY);
-	if (ValidFileNameComponent(name))
-		return TRUE;
-	(void)ConvertWCharToUtf8(name, file->local_error_name, sizeof(file->local_error_name));
-	return refuse_local_files(file, CLIPRDR_LOCAL_FILES_INVALID_NAME);
-}
-
-static BOOL check_local_path(CliprdrLocalStream* stream, const char* path)
-{
-	size_t end = strlen(path);
-	while ((end > 0) && (path[end - 1] == '/'))
-		end--;
-	size_t start = end;
-	while ((start > 0) && (path[start - 1] != '/'))
-		start--;
-	WCHAR* name = ConvertUtf8NToWCharAlloc(&path[start], end - start, nullptr);
-	const BOOL rc = name && check_local_entry(stream, name);
-	free(name);
-	return rc;
-}
-
 static BOOL append_entry(CliprdrLocalStream* stream, const char* path)
 {
 	CliprdrLocalFile* tmp = realloc(stream->files, sizeof(CliprdrLocalFile) * (stream->count + 1));
@@ -2778,17 +2846,6 @@ static BOOL is_directory(const char* path)
 	return (fileInformation.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-static BOOL is_symbolic_link(const char* path)
-{
-#ifdef _WIN32
-	WINPR_UNUSED(path);
-	return FALSE;
-#else
-	struct stat info = WINPR_C_ARRAY_INIT;
-	return (lstat(path, &info) == 0) && S_ISLNK(info.st_mode);
-#endif
-}
-
 static BOOL add_directory(CliprdrLocalStream* stream, const char* path)
 {
 	char* wildcardpath = GetCombinedPath(path, "*");
@@ -2819,8 +2876,6 @@ static BOOL add_directory(CliprdrLocalStream* stream, const char* path)
 			continue;
 		if (_wcscmp(FindFileData.cFileName, dotdot) == 0)
 			continue;
-		if (!check_local_time(stream->context))
-			goto fail;
 
 		char cFileName[MAX_PATH] = WINPR_C_ARRAY_INIT;
 		(void)ConvertWCharNToUtf8(FindFileData.cFileName, ARRAYSIZE(FindFileData.cFileName),
@@ -2831,17 +2886,9 @@ static BOOL add_directory(CliprdrLocalStream* stream, const char* path)
 		if (!next)
 			goto fail;
 
-		/* A link may lead out of the copied folder, or back into it. WinPR (synthetic_file.c)
-		 * skips the same entries: both lists must match by index. */
-		if (is_symbolic_link(next))
-		{
-			stream->skippedLinks++;
-			continue;
-		}
-
-		if (!check_local_entry(stream, FindFileData.cFileName) || !append_entry(stream, next))
+		if (!append_entry(stream, next))
 			goto fail;
-		if (FindFileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+		if (is_directory(next))
 		{
 			if (!add_directory(stream, next))
 				goto fail;
@@ -2864,7 +2911,6 @@ static BOOL cliprdr_local_stream_update(CliprdrLocalStream* stream, const char* 
 		return TRUE;
 
 	cliprdr_local_files_free(stream);
-	stream->skippedLinks = 0;
 
 	stream->files = calloc(size, sizeof(CliprdrLocalFile));
 	if (!stream->files)
@@ -2890,8 +2936,7 @@ static BOOL cliprdr_local_stream_update(CliprdrLocalStream* stream, const char* 
 		dname = winpr_str_url_decode(cname, nlen);
 		if (!dname)
 			goto fail;
-		if (!check_local_time(stream->context) || !check_local_path(stream, dname) ||
-		    !append_entry(stream, dname))
+		if (!append_entry(stream, dname))
 			goto fail;
 
 		if (is_directory(dname))
@@ -2903,13 +2948,8 @@ static BOOL cliprdr_local_stream_update(CliprdrLocalStream* stream, const char* 
 		ptr = strtok_s(nullptr, "\r\n", &saveptr);
 	}
 
-	if (stream->skippedLinks > 0)
-		WLog_Print(stream->context->log, WLOG_INFO,
-		           "skipped %" PRIuz " symbolic links inside copied folders", stream->skippedLinks);
 	rc = TRUE;
 fail:
-	if (!rc)
-		cliprdr_local_files_free(stream);
 	free(dname);
 	free(copy);
 	return rc;
@@ -3120,33 +3160,13 @@ BOOL cliprdr_file_context_update_client_data(CliprdrFileContext* file, const cha
 	if (!cliprdr_file_client_content_changed_and_update(file, data, size))
 		return TRUE;
 
-	BYTE hash[WINPR_SHA256_DIGEST_LENGTH] = WINPR_C_ARRAY_INIT;
-	memcpy(hash, file->client_data_hash, sizeof(hash)); /* cleared below */
+	if (!cliprdr_file_context_clear(file))
+		return FALSE;
+
 	UINT32 lockId = file->local_lock_id;
 
 	HashTable_Lock(file->local_streams);
-	file->local_error = CLIPRDR_LOCAL_FILES_OK;
-	file->local_error_name[0] = '\0';
-	file->local_deadline = GetTickCount64() + file->local_max_milliseconds;
 	CliprdrLocalStream* stream = HashTable_GetItemValue(file->local_streams, &lockId);
-
-	/* The server may still read the files it locked. Other files under the same lock would mix
-	 * the contents of both lists. A server locks each new format list, so this is not expected. */
-	if (stream && stream->locked && (stream->count > 0) &&
-	    (memcmp(stream->hash, hash, sizeof(hash)) != 0))
-	{
-		HashTable_Unlock(file->local_streams);
-		memset(file->client_data_hash, 0, sizeof(file->client_data_hash));
-		WLog_Print(file->log, WLOG_WARN, "the server locked another file list, not replacing it");
-		return FALSE;
-	}
-
-	if (!cliprdr_file_context_clear(file))
-	{
-		HashTable_Unlock(file->local_streams);
-		return FALSE;
-	}
-	stream = HashTable_GetItemValue(file->local_streams, &lockId);
 
 	WLog_Print(file->log, WLOG_DEBUG, "update client file list (stream=%p)...", (void*)stream);
 	if (stream)
@@ -3156,17 +3176,402 @@ BOOL cliprdr_file_context_update_client_data(CliprdrFileContext* file, const cha
 		stream = cliprdr_local_stream_new(file, lockId, data, size);
 		rc = stream && HashTable_Insert(file->local_streams, &stream->lockId, stream);
 		if (!rc)
-		{
 			cliprdr_local_stream_free(stream);
-			stream = nullptr;
-		}
 	}
-	if (stream)
-		memcpy(stream->hash, hash, sizeof(hash));
 	// HashTable_Insert owns stream
 	// NOLINTNEXTLINE(clang-analyzer-unix.Malloc)
 	HashTable_Unlock(file->local_streams);
 	return rc;
+}
+
+#ifndef _WIN32
+/* How long a paste can go without a read and still count as running. The server does not tell
+ * when a paste ends, and the user may have to answer a question first. */
+static const UINT64 local_paste_silence = 120000;
+
+typedef struct
+{
+	CliprdrFileContext* context;
+	CliprdrLocalFile* files;
+	size_t count;
+	size_t capacity;
+	size_t skippedLinks;
+	size_t maxEntries;
+	UINT64 deadline; /* 0 for none */
+	struct stat root; /* of the copied item */
+	char* name;      /* of a refused file */
+	size_t nameSize;
+} LocalListing;
+
+static CLIPRDR_LOCAL_FILES_ERROR refuse_local_file(const LocalListing* list, const char* name,
+                                                   CLIPRDR_LOCAL_FILES_ERROR error)
+{
+	(void)_snprintf(list->name, list->nameSize, "%s", name);
+	return error;
+}
+
+/* ValidFileNameComponent accepts some names Windows cannot create. */
+static BOOL is_windows_name(const char* name)
+{
+	const size_t length = strlen(name);
+	if ((length == 0) || (name[length - 1] == '.'))
+		return FALSE;
+	for (size_t x = 0; x < length; x++)
+	{
+		if ((unsigned char)name[x] < 0x20)
+			return FALSE;
+	}
+	WCHAR* wide = ConvertUtf8ToWCharAlloc(name, nullptr);
+	const BOOL valid = wide && ValidFileNameComponent(wide);
+	free(wide);
+	return valid;
+}
+
+static CLIPRDR_LOCAL_FILES_ERROR check_listing_time(const LocalListing* list)
+{
+	return (list->deadline && (GetTickCount64() > list->deadline)) ? CLIPRDR_LOCAL_FILES_TOO_SLOW
+	                                                               : CLIPRDR_LOCAL_FILES_OK;
+}
+
+static CLIPRDR_LOCAL_FILES_ERROR list_local_entry(LocalListing* list, const char* path,
+                                                  size_t relative, const struct stat* info)
+{
+	const char* slash = strrchr(path, '/');
+	const char* name = slash ? slash + 1 : path;
+
+	if (list->maxEntries && (list->count >= list->maxEntries))
+		return CLIPRDR_LOCAL_FILES_TOO_MANY;
+	if (!is_windows_name(name))
+		return refuse_local_file(list, name, CLIPRDR_LOCAL_FILES_INVALID_NAME);
+	const SSIZE_T length = ConvertUtf8ToWChar(&path[relative], nullptr, 0);
+	if ((length <= 0) || ((size_t)length >= ARRAYSIZE(((FILEDESCRIPTORW*)nullptr)->cFileName)))
+		return refuse_local_file(list, name, CLIPRDR_LOCAL_FILES_PATH_TOO_LONG);
+
+	if (list->count == list->capacity)
+	{
+		const size_t capacity = list->capacity ? list->capacity * 2 : 64;
+		CliprdrLocalFile* files = realloc(list->files, capacity * sizeof(CliprdrLocalFile));
+		if (!files)
+			return CLIPRDR_LOCAL_FILES_FAILED;
+		list->files = files;
+		list->capacity = capacity;
+	}
+	CliprdrLocalFile* f = &list->files[list->count];
+	if (!cliprdr_local_file_new(list->context, f, path))
+		return CLIPRDR_LOCAL_FILES_FAILED;
+	list->count++;
+	f->listed = TRUE;
+	f->directory = S_ISDIR(info->st_mode);
+	f->size = f->directory ? 0 : (INT64)info->st_size;
+	f->relative = relative;
+	f->modified = (INT64)info->st_mtime;
+	f->device = (UINT64)info->st_dev;
+	f->inode = (UINT64)info->st_ino;
+	f->rootDevice = (UINT64)list->root.st_dev;
+	f->rootInode = (UINT64)list->root.st_ino;
+	return CLIPRDR_LOCAL_FILES_OK;
+}
+
+/* Lists what is inside a folder. Closes fd. */
+static CLIPRDR_LOCAL_FILES_ERROR list_local_folder(LocalListing* list, int fd, const char* path,
+                                                   size_t relative)
+{
+	const char* slash = strrchr(path, '/');
+	const char* folder = slash ? slash + 1 : path;
+	DIR* dir = (fd >= 0) ? fdopendir(fd) : nullptr;
+	if (!dir)
+	{
+		if (fd >= 0)
+			(void)close(fd);
+		return refuse_local_file(list, folder, CLIPRDR_LOCAL_FILES_UNREADABLE);
+	}
+
+	CLIPRDR_LOCAL_FILES_ERROR rc = CLIPRDR_LOCAL_FILES_OK;
+	while (rc == CLIPRDR_LOCAL_FILES_OK)
+	{
+		errno = 0;
+		// NOLINTNEXTLINE(concurrency-mt-unsafe): the stream is used by this thread only
+		const struct dirent* entry = readdir(dir);
+		if (!entry)
+		{
+			if (errno != 0)
+				rc = refuse_local_file(list, folder, CLIPRDR_LOCAL_FILES_UNREADABLE);
+			break;
+		}
+		const char* name = entry->d_name;
+		if ((strcmp(name, ".") == 0) || (strcmp(name, "..") == 0))
+			continue;
+		rc = check_listing_time(list);
+		if (rc != CLIPRDR_LOCAL_FILES_OK)
+			break;
+		/* macOS keeps the custom icon of a folder in this file. Windows has no use for it and
+		 * does not allow the name. */
+		if (strcmp(name, "Icon\r") == 0)
+			continue;
+
+		struct stat info = WINPR_C_ARRAY_INIT;
+		if (fstatat(dirfd(dir), name, &info, AT_SYMLINK_NOFOLLOW) != 0)
+		{
+			if (errno == ENOENT)
+				continue; /* deleted just now */
+			rc = refuse_local_file(list, name, CLIPRDR_LOCAL_FILES_UNREADABLE);
+			break;
+		}
+		/* A link may lead out of the copied folder, or back into it. */
+		if (S_ISLNK(info.st_mode))
+		{
+			list->skippedLinks++;
+			continue;
+		}
+		if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode))
+			continue;
+
+		char* child = nullptr;
+		size_t length = 0;
+		if (winpr_asprintf(&child, &length, "%s/%s", path, name) < 0)
+		{
+			rc = CLIPRDR_LOCAL_FILES_FAILED;
+			break;
+		}
+		rc = list_local_entry(list, child, relative, &info);
+		if ((rc == CLIPRDR_LOCAL_FILES_OK) && S_ISDIR(info.st_mode))
+			rc = list_local_folder(
+			    list, openat(dirfd(dir), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC),
+			    child, relative);
+		free(child);
+	}
+	(void)closedir(dir);
+	return rc;
+}
+
+/* A file or folder the user copied. It may be a link, which stands for its target. */
+static CLIPRDR_LOCAL_FILES_ERROR list_local_uri(LocalListing* list, const char* uri)
+{
+	if (strncmp("file:///", uri, 8) == 0)
+		uri += 7;
+	else if (strncmp("file:/", uri, 6) == 0)
+		uri += 5;
+
+	char* path = winpr_str_url_decode(uri, strlen(uri));
+	if (!path)
+		return CLIPRDR_LOCAL_FILES_FAILED;
+
+	/* macOS writes folder URIs with a trailing slash. */
+	size_t length = strlen(path);
+	while ((length > 0) && (path[length - 1] == '/'))
+		path[--length] = '\0';
+
+	CLIPRDR_LOCAL_FILES_ERROR rc = CLIPRDR_LOCAL_FILES_FAILED;
+	const char* slash = strrchr(path, '/');
+	if ((path[0] == '/') && slash)
+	{
+		const size_t relative = (size_t)(slash - path) + 1;
+		struct stat* root = &list->root;
+		if ((stat(path, root) != 0) || (!S_ISREG(root->st_mode) && !S_ISDIR(root->st_mode)))
+			rc = refuse_local_file(list, &path[relative], CLIPRDR_LOCAL_FILES_UNREADABLE);
+		else
+			rc = list_local_entry(list, path, relative, root);
+		if ((rc == CLIPRDR_LOCAL_FILES_OK) && S_ISDIR(root->st_mode))
+			rc = list_local_folder(list, open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC), path,
+			                       relative);
+	}
+	free(path);
+	return rc;
+}
+
+static CLIPRDR_LOCAL_FILES_ERROR list_local_uris(LocalListing* list, const char* uris, size_t size)
+{
+	char* copy = strndup(uris, size);
+	if (!copy)
+		return CLIPRDR_LOCAL_FILES_FAILED;
+
+	CLIPRDR_LOCAL_FILES_ERROR rc = CLIPRDR_LOCAL_FILES_OK;
+	char* saveptr = nullptr;
+	for (char* uri = strtok_s(copy, "\r\n", &saveptr); uri && (rc == CLIPRDR_LOCAL_FILES_OK);
+	     uri = strtok_s(nullptr, "\r\n", &saveptr))
+	{
+		rc = check_listing_time(list);
+		if (rc == CLIPRDR_LOCAL_FILES_OK)
+			rc = list_local_uri(list, uri);
+	}
+	free(copy);
+	if ((rc == CLIPRDR_LOCAL_FILES_OK) && (list->count == 0))
+		rc = CLIPRDR_LOCAL_FILES_FAILED;
+	return rc;
+}
+
+static BOOL describe_local_file(const CliprdrLocalFile* f, FILEDESCRIPTORW* descriptor)
+{
+	descriptor->dwFlags = FD_ATTRIBUTES | FD_FILESIZE | FD_WRITESTIME | FD_PROGRESSUI;
+	descriptor->dwFileAttributes = f->directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+	descriptor->nFileSizeHigh = (DWORD)((UINT64)f->size >> 32);
+	descriptor->nFileSizeLow = (DWORD)((UINT64)f->size & UINT32_MAX);
+
+	const INT64 epoch = 11644473600; /* seconds from 1601 to 1970 */
+	const UINT64 modified = (f->modified > -epoch) ? (UINT64)(f->modified + epoch) * 10000000 : 0;
+	descriptor->ftLastWriteTime.dwHighDateTime = (DWORD)(modified >> 32);
+	descriptor->ftLastWriteTime.dwLowDateTime = (DWORD)(modified & UINT32_MAX);
+
+	char* name = _strdup(&f->name[f->relative]);
+	if (!name)
+		return FALSE;
+	for (char* c = strchr(name, '/'); c; c = strchr(c, '/'))
+		*c = '\\';
+	const SSIZE_T length =
+	    ConvertUtf8ToWChar(name, descriptor->cFileName, ARRAYSIZE(descriptor->cFileName));
+	free(name);
+	return (length > 0) && ((size_t)length < ARRAYSIZE(descriptor->cFileName));
+}
+
+static CLIPRDR_LOCAL_FILES_ERROR describe_local_files(const CliprdrLocalStream* stream,
+                                                      FILEDESCRIPTORW** descriptors, UINT32* count)
+{
+	FILEDESCRIPTORW* list = calloc(stream->count, sizeof(FILEDESCRIPTORW));
+	if (!list)
+		return CLIPRDR_LOCAL_FILES_FAILED;
+	for (size_t x = 0; x < stream->count; x++)
+	{
+		if (!describe_local_file(&stream->files[x], &list[x]))
+		{
+			free(list);
+			return CLIPRDR_LOCAL_FILES_FAILED;
+		}
+	}
+	*descriptors = list;
+	*count = (UINT32)stream->count;
+	return CLIPRDR_LOCAL_FILES_OK;
+}
+
+static void reset_local_reads(CliprdrLocalStream* stream)
+{
+	stream->unfinished = 0;
+	for (size_t x = 0; x < stream->count; x++)
+	{
+		CliprdrLocalFile* f = &stream->files[x];
+		f->finished = (f->size == 0);
+		if (!f->finished)
+			stream->unfinished++;
+	}
+}
+
+/* The list the server is reading from, or null. A new one would change what its indexes mean. */
+static CliprdrLocalStream* local_stream_in_use(CliprdrFileContext* file)
+{
+	const UINT32 lockId = file->local_lock_id;
+	CliprdrLocalStream* stream = HashTable_GetItemValue(file->local_streams, &lockId);
+	if (!stream || (stream->unfinished == 0) || (stream->lastRead == 0) ||
+	    (GetTickCount64() - stream->lastRead > local_paste_silence))
+		return nullptr;
+	return stream;
+}
+
+/* Returns whether the list in use decides the answer. */
+static BOOL answer_from_list_in_use(CliprdrFileContext* file, const BYTE* hash, size_t length,
+                                    FILEDESCRIPTORW** descriptors, UINT32* count,
+                                    CLIPRDR_LOCAL_FILES_ERROR* rc)
+{
+	CliprdrLocalStream* stream = local_stream_in_use(file);
+	if (!stream)
+		return FALSE;
+	if (memcmp(stream->hash, hash, length) != 0)
+	{
+		/* A server locks each new format list, so this is not expected. */
+		if (!stream->locked)
+			return FALSE;
+		WLog_Print(file->log, WLOG_WARN, "the server still reads another file list");
+		*rc = CLIPRDR_LOCAL_FILES_FAILED;
+		return TRUE;
+	}
+	WLog_Print(file->log, WLOG_DEBUG, "the server still reads these files, repeating their list");
+	reset_local_reads(stream);
+	*rc = describe_local_files(stream, descriptors, count);
+	return TRUE;
+}
+
+static CLIPRDR_LOCAL_FILES_ERROR set_local_listing(CliprdrFileContext* file, LocalListing* list,
+                                                   const BYTE* hash, size_t length,
+                                                   FILEDESCRIPTORW** descriptors, UINT32* count)
+{
+	if (!cliprdr_file_context_clear(file))
+		return CLIPRDR_LOCAL_FILES_FAILED;
+
+	const UINT32 lockId = file->local_lock_id;
+	CliprdrLocalStream* stream = HashTable_GetItemValue(file->local_streams, &lockId);
+	if (!stream)
+	{
+		stream = cliprdr_local_stream_new(file, lockId, nullptr, 0);
+		if (!stream || !HashTable_Insert(file->local_streams, &stream->lockId, stream))
+		{
+			cliprdr_local_stream_free(stream);
+			return CLIPRDR_LOCAL_FILES_FAILED;
+		}
+	}
+	// NOLINTNEXTLINE(clang-analyzer-unix.Malloc): HashTable_Insert owns stream
+	cliprdr_local_files_free(stream);
+	stream->files = list->files;
+	stream->count = list->count;
+	list->files = nullptr;
+	list->count = 0;
+	memcpy(stream->hash, hash, length);
+	stream->lastRead = 0;
+	reset_local_reads(stream);
+	return describe_local_files(stream, descriptors, count);
+}
+#endif
+
+CLIPRDR_LOCAL_FILES_ERROR
+cliprdr_file_context_list_local_files(CliprdrFileContext* file, const char* uris, size_t size,
+                                      size_t maxEntries, UINT32 maxMilliseconds,
+                                      FILEDESCRIPTORW** descriptors, UINT32* count, char* name,
+                                      size_t nameSize)
+{
+	WINPR_ASSERT(file);
+	WINPR_ASSERT(uris || (size == 0));
+	WINPR_ASSERT(descriptors);
+	WINPR_ASSERT(count);
+	WINPR_ASSERT(name && (nameSize > 0));
+
+	*descriptors = nullptr;
+	*count = 0;
+	name[0] = '\0';
+#ifdef _WIN32
+	WINPR_UNUSED(maxEntries);
+	WINPR_UNUSED(maxMilliseconds);
+	return CLIPRDR_LOCAL_FILES_FAILED;
+#else
+	BYTE hash[WINPR_SHA256_DIGEST_LENGTH] = WINPR_C_ARRAY_INIT;
+	if (!winpr_Digest(WINPR_MD_SHA256, uris, size, hash, sizeof(hash)))
+		return CLIPRDR_LOCAL_FILES_FAILED;
+
+	CLIPRDR_LOCAL_FILES_ERROR rc = CLIPRDR_LOCAL_FILES_FAILED;
+	HashTable_Lock(file->local_streams);
+	BOOL answered = answer_from_list_in_use(file, hash, sizeof(hash), descriptors, count, &rc);
+	HashTable_Unlock(file->local_streams);
+	if (answered)
+		return rc;
+
+	/* Without the lock: this can take seconds, and the server may read files of other lists. */
+	LocalListing list = { .context = file,
+		                  .maxEntries = maxEntries,
+		                  .deadline = maxMilliseconds ? GetTickCount64() + maxMilliseconds : 0,
+		                  .name = name,
+		                  .nameSize = nameSize };
+	rc = list_local_uris(&list, uris, size);
+	if (list.skippedLinks > 0)
+		WLog_Print(file->log, WLOG_INFO, "skipped %" PRIuz " symbolic links inside copied folders",
+		           list.skippedLinks);
+	if (rc == CLIPRDR_LOCAL_FILES_OK)
+	{
+		HashTable_Lock(file->local_streams);
+		if (!answer_from_list_in_use(file, hash, sizeof(hash), descriptors, count, &rc))
+			rc = set_local_listing(file, &list, hash, sizeof(hash), descriptors, count);
+		HashTable_Unlock(file->local_streams);
+	}
+	for (size_t x = 0; x < list.count; x++)
+		cliprdr_local_file_free(&list.files[x]);
+	free(list.files);
+	return rc;
+#endif
 }
 
 UINT32 cliprdr_file_context_current_flags(CliprdrFileContext* file)
@@ -3298,26 +3703,6 @@ void cliprdr_file_context_set_local_read_callbacks(CliprdrFileContext* file,
 	file->local_userdata = userdata;
 }
 
-void cliprdr_file_context_set_local_file_limits(CliprdrFileContext* file, size_t maxEntries,
-                                                UINT32 maxMilliseconds)
-{
-	WINPR_ASSERT(file);
-	file->local_max_entries = maxEntries;
-	file->local_max_milliseconds = maxMilliseconds;
-}
-
-CLIPRDR_LOCAL_FILES_ERROR cliprdr_file_context_get_local_files_error(CliprdrFileContext* file,
-                                                                    char* name, size_t size)
-{
-	WINPR_ASSERT(file);
-	HashTable_Lock(file->local_streams);
-	const CLIPRDR_LOCAL_FILES_ERROR error = file->local_error;
-	if (name && (size > 0))
-		(void)_snprintf(name, size, "%s", file->local_error_name);
-	HashTable_Unlock(file->local_streams);
-	return error;
-}
-
 const char* cliprdr_file_context_get_local_path(CliprdrFileContext* file, UINT32 clipDataId,
                                                 size_t index)
 {
@@ -3329,6 +3714,20 @@ const char* cliprdr_file_context_get_local_path(CliprdrFileContext* file, UINT32
 		name = stream->files[index].name;
 	HashTable_Unlock(file->local_streams);
 	return name;
+}
+
+UINT64 cliprdr_file_context_get_local_size(CliprdrFileContext* file, UINT32 clipDataId,
+                                           size_t index)
+{
+	WINPR_ASSERT(file);
+	UINT64 size = 0;
+	HashTable_Lock(file->local_streams);
+	const CliprdrLocalStream* stream = HashTable_GetItemValue(file->local_streams, &clipDataId);
+	if (stream && (index < stream->count) && stream->files[index].listed &&
+	    (stream->files[index].size > 0))
+		size = (UINT64)stream->files[index].size;
+	HashTable_Unlock(file->local_streams);
+	return size;
 }
 
 void cliprdr_file_context_set_data_locking(CliprdrFileContext* file, BOOL enabled)

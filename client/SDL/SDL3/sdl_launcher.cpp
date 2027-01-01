@@ -726,7 +726,8 @@ bool SdlLauncher::sendClipboardFiles(uint64_t offer, const SdlClipFileList* list
 			number(event.get(), "totalBytes", static_cast<double>(*list->totalBytes));
 		boolean(event.get(), "clipboardInFinder", inFinder);
 	}
-	return send(std::move(event));
+	// Only the newest offer counts, and its withdrawal must not get lost.
+	return sendLatest("clipboard_files", std::move(event));
 }
 bool SdlLauncher::sendClipboardTransfer(const std::string& requestId,
                                         const SdlClipProgress& progress)
@@ -759,7 +760,9 @@ bool SdlLauncher::sendClipboardProgress(const char* type, const std::string& req
 			number(transfer, "fileIndex", static_cast<double>(*progress.fileIndex));
 	}
 	if (!progress.fileName.empty() && ((progress.fileCount && progress.fileIndex) ||
-	                                   (progress.failure == SdlClipFailure::InvalidName)))
+	                                   (progress.failure == SdlClipFailure::InvalidName) ||
+	                                   (progress.failure == SdlClipFailure::PathTooLong) ||
+	                                   (progress.failure == SdlClipFailure::Unreadable)))
 		text(transfer, "fileName", progress.fileName.c_str());
 	if (progress.phase == SdlClipPhase::Failed)
 		text(transfer, "failure", sdlClipFailureName(progress.failure));
@@ -768,7 +771,8 @@ bool SdlLauncher::sendClipboardProgress(const char* type, const std::string& req
 }
 bool SdlLauncher::sendClipboardListing(const std::string& holdId, const SdlClipFileList& list)
 {
-	// Several bounded frames: one frame per copy could exceed the protocol limit.
+	// Several bounded frames: one frame per copy could exceed the protocol limit. A launcher that
+	// waits for the rest of a listing must get it, so these do not count for the queue limit.
 	size_t offset = 0;
 	do
 	{
@@ -781,6 +785,7 @@ bool SdlLauncher::sendClipboardListing(const std::string& holdId, const SdlClipF
 		auto entries = WINPR_JSON_AddArrayToObject(event.get(), "clipboardEntries");
 		if (!entries)
 			return false;
+		const auto key = "clipboard_listing/" + holdId + "/" + std::to_string(offset);
 		const auto end = std::min(list.files.size(), offset + clipboardListingPage);
 		for (; offset < end; offset++)
 		{
@@ -798,7 +803,7 @@ bool SdlLauncher::sendClipboardListing(const std::string& holdId, const SdlClipF
 				return false;
 			std::ignore = entry.release();
 		}
-		if (!send(std::move(event)))
+		if (!sendLatest(key, std::move(event)))
 			return false;
 	} while (offset < list.files.size());
 	return true;
@@ -810,7 +815,7 @@ bool SdlLauncher::sendClipboardListingFailure(const std::string& holdId, SdlClip
 		return false;
 	text(event.get(), "requestId", holdId.c_str());
 	text(event.get(), "clipboardFailure", sdlClipFailureName(failure));
-	return send(std::move(event));
+	return sendLatest("clipboard_listing/" + holdId, std::move(event));
 }
 SdlLauncher::Json SdlLauncher::request(Json event, const char* responseType)
 {
