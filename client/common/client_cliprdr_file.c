@@ -25,6 +25,9 @@
 
 #include <stdlib.h>
 #include <errno.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #ifdef WITH_FUSE
 #define FUSE_USE_VERSION 30
@@ -156,6 +159,8 @@ typedef struct
 	UINT32 lockId;
 	BOOL locked;
 	size_t count;
+	size_t skippedLinks;
+	BYTE hash[WINPR_SHA256_DIGEST_LENGTH]; /* of the URI list the files come from */
 	CliprdrLocalFile* files;
 	CliprdrFileContext* context;
 } CliprdrLocalStream;
@@ -2663,7 +2668,7 @@ static BOOL cliprdr_local_file_new(CliprdrFileContext* context, CliprdrLocalFile
 
 	*f = empty;
 	f->context = context;
-	f->name = winpr_str_url_decode(path, strlen(path));
+	f->name = _strdup(path);
 	if (!f->name)
 		goto fail;
 
@@ -2727,6 +2732,17 @@ static BOOL is_directory(const char* path)
 	return (fileInformation.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+static BOOL is_symbolic_link(const char* path)
+{
+#ifdef _WIN32
+	WINPR_UNUSED(path);
+	return FALSE;
+#else
+	struct stat info = WINPR_C_ARRAY_INIT;
+	return (lstat(path, &info) == 0) && S_ISLNK(info.st_mode);
+#endif
+}
+
 static BOOL add_directory(CliprdrLocalStream* stream, const char* path)
 {
 	char* wildcardpath = GetCombinedPath(path, "*");
@@ -2767,9 +2783,17 @@ static BOOL add_directory(CliprdrLocalStream* stream, const char* path)
 		if (!next)
 			goto fail;
 
+		/* A link may lead out of the copied folder, or back into it. WinPR (synthetic_file.c)
+		 * skips the same entries: both lists must match by index. */
+		if (is_symbolic_link(next))
+		{
+			stream->skippedLinks++;
+			continue;
+		}
+
 		if (!append_entry(stream, next))
 			goto fail;
-		if (is_directory(next))
+		if (FindFileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
 		{
 			if (!add_directory(stream, next))
 				goto fail;
@@ -2792,6 +2816,7 @@ static BOOL cliprdr_local_stream_update(CliprdrLocalStream* stream, const char* 
 		return TRUE;
 
 	cliprdr_local_files_free(stream);
+	stream->skippedLinks = 0;
 
 	stream->files = calloc(size, sizeof(CliprdrLocalFile));
 	if (!stream->files)
@@ -2829,6 +2854,9 @@ static BOOL cliprdr_local_stream_update(CliprdrLocalStream* stream, const char* 
 		ptr = strtok_s(nullptr, "\r\n", &saveptr);
 	}
 
+	if (stream->skippedLinks > 0)
+		WLog_Print(stream->context->log, WLOG_INFO,
+		           "skipped %" PRIuz " symbolic links inside copied folders", stream->skippedLinks);
 	rc = TRUE;
 fail:
 	free(dname);
@@ -3041,13 +3069,30 @@ BOOL cliprdr_file_context_update_client_data(CliprdrFileContext* file, const cha
 	if (!cliprdr_file_client_content_changed_and_update(file, data, size))
 		return TRUE;
 
-	if (!cliprdr_file_context_clear(file))
-		return FALSE;
-
+	BYTE hash[WINPR_SHA256_DIGEST_LENGTH] = WINPR_C_ARRAY_INIT;
+	memcpy(hash, file->client_data_hash, sizeof(hash)); /* cleared below */
 	UINT32 lockId = file->local_lock_id;
 
 	HashTable_Lock(file->local_streams);
 	CliprdrLocalStream* stream = HashTable_GetItemValue(file->local_streams, &lockId);
+
+	/* The server may still read the files it locked. Other files under the same lock would mix
+	 * the contents of both lists. A server locks each new format list, so this is not expected. */
+	if (stream && stream->locked && (stream->count > 0) &&
+	    (memcmp(stream->hash, hash, sizeof(hash)) != 0))
+	{
+		HashTable_Unlock(file->local_streams);
+		memset(file->client_data_hash, 0, sizeof(file->client_data_hash));
+		WLog_Print(file->log, WLOG_WARN, "the server locked another file list, not replacing it");
+		return FALSE;
+	}
+
+	if (!cliprdr_file_context_clear(file))
+	{
+		HashTable_Unlock(file->local_streams);
+		return FALSE;
+	}
+	stream = HashTable_GetItemValue(file->local_streams, &lockId);
 
 	WLog_Print(file->log, WLOG_DEBUG, "update client file list (stream=%p)...", (void*)stream);
 	if (stream)
@@ -3057,8 +3102,13 @@ BOOL cliprdr_file_context_update_client_data(CliprdrFileContext* file, const cha
 		stream = cliprdr_local_stream_new(file, lockId, data, size);
 		rc = HashTable_Insert(file->local_streams, &stream->lockId, stream);
 		if (!rc)
+		{
 			cliprdr_local_stream_free(stream);
+			stream = nullptr;
+		}
 	}
+	if (stream)
+		memcpy(stream->hash, hash, sizeof(hash));
 	// HashTable_Insert owns stream
 	// NOLINTNEXTLINE(clang-analyzer-unix.Malloc)
 	HashTable_Unlock(file->local_streams);
