@@ -9,6 +9,8 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <winpr/file.h>
@@ -45,6 +47,18 @@ struct SdlClipFileList
 	[[nodiscard]] static bool parse(const std::uint8_t* data, std::size_t size,
 	                                SdlClipFileList& list);
 
+	/** The file at an index of files, alone and without its folders. Empty for a folder. */
+	[[nodiscard]] std::optional<SdlClipFileList> single(std::size_t index) const;
+
+	/** The entries at these indexes of files, with their folders, in the order of the list.
+	 * Empty when there is none, or when an index is unknown. */
+	[[nodiscard]] std::optional<SdlClipFileList>
+	select(const std::vector<std::uint64_t>& indexes) const;
+
+	/** Whether two entries would get the same path on a Mac volume, which usually ignores case.
+	 * Windows can copy files of several folders at once, for example from search results. */
+	[[nodiscard]] bool hasSameNames() const;
+
 	/** Whether Finder paste may read this offer without a long block. */
 	[[nodiscard]] bool smallEnoughForFinder() const;
 };
@@ -66,7 +80,13 @@ enum class SdlClipFailure
 	Unavailable,
 	Destination,
 	TimedOut,
-	Busy
+	Busy,
+	/* local files that are not announced to the server */
+	TooManyFiles,
+	TooSlow,
+	InvalidName,
+	PathTooLong,
+	Unreadable
 };
 
 [[nodiscard]] const char* sdlClipPhaseName(SdlClipPhase phase);
@@ -113,7 +133,7 @@ class SdlClipSource
 
 /** Copies one file list into a destination folder.
  *
- * Top-level names that already exist get a Finder-style " 2" suffix; nothing is
+ * Names that already exist get a " (2)" suffix, as in Windows; nothing is
  * overwritten and no symbolic link is followed. Each file is written under a hidden
  * temporary name and renamed into place only once complete. Cancellation or failure
  * removes the incomplete file; files that were already complete are kept. */
@@ -126,9 +146,10 @@ class SdlClipTransfer
 	static constexpr std::uint32_t chunkSize = 1024 * 1024;
 	static constexpr std::chrono::milliseconds reportInterval{ 250 };
 
-	/* destination is an open directory descriptor; the transfer closes it. */
+	/* destination is an open directory descriptor; the transfer closes it. A negative one
+	 * fails the transfer, with destinationError as the reason in the summary. */
 	SdlClipTransfer(SdlClipFileList list, int destination, SdlClipSource& source, Report report,
-	                const std::atomic<bool>& cancelled);
+	                const std::atomic<bool>& cancelled, int destinationError = 0);
 	~SdlClipTransfer();
 	SdlClipTransfer(const SdlClipTransfer&) = delete;
 	SdlClipTransfer& operator=(const SdlClipTransfer&) = delete;
@@ -136,7 +157,11 @@ class SdlClipTransfer
 	/** Runs to completion and returns the terminal snapshot, which is also reported. */
 	SdlClipProgress run();
 
-	/** Opens an absolute directory path without following symbolic links. */
+	/** How run() ended, for the log: reason, step, system error and progress. Never
+	 * contains a file name or path. */
+	[[nodiscard]] std::string summary() const;
+
+	/** Opens an absolute directory path without following symbolic links. Sets errno. */
 	[[nodiscard]] static int openDestination(const std::string& path);
 
   private:
@@ -144,24 +169,35 @@ class SdlClipTransfer
 	{
 		SdlClipPhase phase = SdlClipPhase::Copying;
 		SdlClipFailure failure = SdlClipFailure::None;
+		const char* step = nullptr; /* what failed, for the log */
+		int error = 0;              /* errno of a failed local step */
 	};
 
+	/* Reads errno, so call it right after the step that failed. */
+	[[nodiscard]] static Outcome destinationFailure(const char* step);
 	[[nodiscard]] Outcome prepare();
 	[[nodiscard]] Outcome copyEntry(const SdlClipFile& file);
-	[[nodiscard]] Outcome download(int parent, const std::string& name, const SdlClipFile& file,
-	                               bool unique);
-	[[nodiscard]] Outcome sourceFailure(SdlClipSource::Status status) const;
-	[[nodiscard]] int topLevelDirectory(const std::string& name, bool create);
-	[[nodiscard]] int parentDirectory(const std::vector<std::string>& components);
+	[[nodiscard]] Outcome download(int parent, const SdlClipFile& file);
+	[[nodiscard]] static Outcome sourceFailure(SdlClipSource::Status status, const char* step);
+	/* Whether a numbered name belongs to another entry of the list in the same folder. */
+	[[nodiscard]] bool takenByList(const std::string& folder, const std::string& candidate,
+	                               unsigned attempt) const;
+	/* Opens a folder of the list in its open parent, and creates it the first time. */
+	[[nodiscard]] int openFolder(int parent, const std::string& path);
+	/* Opens the folder of an entry, and creates it when the list did not name it before. */
+	[[nodiscard]] int parentFolder(const std::string& path);
 	void report(bool force);
 	SdlClipProgress finish(Outcome outcome);
 
 	SdlClipFileList _list;
 	int _destination;
+	int _destinationError; /* errno when the folder could not be opened */
 	SdlClipSource& _source;
 	Report _report;
 	const std::atomic<bool>& _cancelled;
 	SdlClipProgress _progress;
+	Outcome _ended;
 	Clock::time_point _lastReport{};
-	std::vector<std::pair<std::string, std::string>> _topLevelNames; /* remote, local */
+	std::unordered_map<std::string, std::string> _folders; /* local name by path in the list */
+	std::unordered_set<std::string> _listedPaths; /* also of folders, in lower case */
 };

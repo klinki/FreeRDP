@@ -418,6 +418,34 @@ namespace
 			std::lock_guard lock(mutex);
 			cancelled.push_back(requestId);
 		}
+		std::vector<std::string> events;
+		void holdClipboardFiles(const std::string& holdId, uint64_t value) override
+		{
+			std::lock_guard lock(mutex);
+			events.push_back("hold " + holdId + " " + std::to_string(value));
+		}
+		void releaseClipboardFiles(const std::string& holdId) override
+		{
+			std::lock_guard lock(mutex);
+			events.push_back("release " + holdId);
+		}
+		void receiveHeldClipboardFile(const std::string& requestId, const std::string& path,
+		                              const std::string& holdId, uint64_t entry) override
+		{
+			std::lock_guard lock(mutex);
+			events.push_back("receive " + requestId + " " + path + " " + holdId + " " +
+			                 std::to_string(entry));
+		}
+		void receiveHeldClipboardFiles(const std::string& requestId, const std::string& path,
+		                               const std::string& holdId,
+		                               const std::vector<uint64_t>& entries) override
+		{
+			std::lock_guard lock(mutex);
+			std::string event = "select " + requestId + " " + path + " " + holdId;
+			for (const auto entry : entries)
+				event += " " + std::to_string(entry);
+			events.push_back(event);
+		}
 	};
 	double getNumber(WINPR_JSON* json, const char* key)
 	{
@@ -446,6 +474,7 @@ namespace
 			require(!c.bridge->clipboardTransfersEnabled(), "Clipboard transfers enabled by default");
 			SdlClipFileList list;
 			require(!c.bridge->sendClipboardFiles(1, &list, false), "Files announced without opt-in");
+			require(!c.bridge->sendClipboardUpload("upload-1", {}), "Upload reported without opt-in");
 			c.command("clipboard_receive", ",\"requestId\":\"r1\",\"clipboardDestination\":\"/tmp\","
 			                               "\"clipboardOffer\":3");
 			requireTransferFailure(c, "r1", "unavailable");
@@ -532,6 +561,25 @@ namespace
 			            getString(transfer, "fileName") == "a.txt" &&
 			            !WINPR_JSON_GetObjectItemCaseSensitive(transfer, "failure"),
 			        "Wrong progress event");
+			require(c.bridge->sendClipboardUpload("upload-1", progress), "Upload not sent");
+			event = c.next();
+			transfer = WINPR_JSON_GetObjectItemCaseSensitive(event.get(), "clipboardTransfer");
+			require(getString(event.get(), "type") == "clipboard_upload" &&
+			            getString(event.get(), "requestId") == "upload-1" &&
+			            getNumber(transfer, "completedBytes") == 10,
+			        "Wrong upload event");
+			SdlClipProgress refused;
+			refused.sequence = 1;
+			refused.phase = SdlClipPhase::Failed;
+			refused.failure = SdlClipFailure::InvalidName;
+			refused.fileName = "a\\b";
+			require(c.bridge->sendClipboardUpload("upload-2", refused), "Refusal not sent");
+			event = c.next();
+			transfer = WINPR_JSON_GetObjectItemCaseSensitive(event.get(), "clipboardTransfer");
+			require(getString(transfer, "phase") == "failed" &&
+			            getString(transfer, "failure") == "invalidName" &&
+			            getString(transfer, "fileName") == "a\\b",
+			        "Wrong refusal event");
 			progress.sequence = 5;
 			progress.phase = SdlClipPhase::Failed;
 			progress.failure = SdlClipFailure::TimedOut;
@@ -543,6 +591,218 @@ namespace
 			        "Wrong failure event");
 			c.bridge->setClipboardHandler(nullptr);
 		}
+	}
+	void clipboardProgressBacklog()
+	{
+		// A launcher that does not read for a while still learns how every transfer ended.
+		Connection c;
+		c.command("start", ",\"arguments\":[],\"displaySelections\":[],\"clipboardTransfers\":true");
+		eventually([&] { return c.bridge->clipboardTransfersEnabled(); },
+		           "Clipboard transfer option not applied");
+		const std::string longName(200, 'x');
+		constexpr uint64_t updates = 5000; // more than the socket and the queue hold
+		SdlClipProgress progress;
+		progress.fileName = longName;
+		progress.fileIndex = 1;
+		progress.fileCount = 1;
+		for (progress.sequence = 1; progress.sequence < updates; progress.sequence++)
+		{
+			progress.phase = SdlClipPhase::Copying;
+			require(c.bridge->sendClipboardTransfer("r1", progress), "Progress refused");
+			require(c.bridge->sendClipboardUpload("upload-1", progress), "Upload refused");
+		}
+		progress.phase = SdlClipPhase::Finished;
+		require(c.bridge->sendClipboardTransfer("r1", progress), "End refused");
+		require(c.bridge->sendClipboardUpload("upload-1", progress), "End of upload refused");
+		SdlClipFileList list;
+		require(c.bridge->sendClipboardFiles(9, &list, false), "Queue full of progress");
+		c.bridge->ended(0, "backlog fixture complete");
+		std::map<std::string, uint64_t> last;
+		std::map<std::string, std::string> phase;
+		size_t received = 0;
+		for (;;)
+		{
+			const auto event = c.next();
+			if (getString(event.get(), "type") == "ended")
+				break;
+			if (getString(event.get(), "type") == "clipboard_files")
+				continue;
+			const auto id = getString(event.get(), "requestId");
+			const auto transfer =
+			    WINPR_JSON_GetObjectItemCaseSensitive(event.get(), "clipboardTransfer");
+			const auto sequence = static_cast<uint64_t>(getNumber(transfer, "sequence"));
+			require(sequence > last[id], "Progress out of order");
+			last[id] = sequence;
+			phase[id] = getString(transfer, "phase");
+			received++;
+		}
+		require(phase["r1"] == "finished" && phase["upload-1"] == "finished",
+		        "The end of a transfer was lost");
+		require(received < 2 * updates, "The fixture never built a backlog");
+	}
+	void clipboardListingBacklog()
+	{
+		Connection c;
+		c.command("start", ",\"arguments\":[],\"displaySelections\":[],\"clipboardTransfers\":true");
+		eventually([&] { return c.bridge->clipboardTransfersEnabled(); },
+		           "Clipboard transfer option not applied");
+		const std::string detail(1000, 'x');
+		for (size_t x = 0; x < 2000; x++) // fills the socket and the queue
+			c.bridge->state(detail.c_str());
+
+		SdlClipFileList list;
+		for (size_t x = 0; x < 4096; x++)
+		{
+			SdlClipFile file;
+			file.path = std::to_string(x);
+			file.size = x;
+			list.files.push_back(file);
+		}
+		list.topLevelCount = list.fileCount = list.files.size();
+		require(c.bridge->sendClipboardFiles(9, &list, false), "Offer refused");
+		require(c.bridge->sendClipboardListing("h1", list), "Listing refused");
+		require(c.bridge->sendClipboardListingFailure("h2", SdlClipFailure::Busy),
+		        "Listing failure refused");
+		require(c.bridge->sendClipboardFiles(0, nullptr, false), "Withdrawal refused");
+
+		size_t states = 0;
+		size_t entries = 0;
+		std::string failure;
+		double offer = -1;
+		while (entries < list.files.size() || failure.empty() || offer != 0)
+		{
+			const auto event = c.next();
+			const auto type = getString(event.get(), "type");
+			if (type == "state")
+				states++;
+			else if (type == "clipboard_files")
+				offer = getNumber(event.get(), "clipboardOffer");
+			else if (getString(event.get(), "requestId") == "h2")
+				failure = getString(event.get(), "clipboardFailure");
+			else
+			{
+				require(type == "clipboard_listing" &&
+				            getNumber(event.get(), "clipboardEntryOffset") == entries,
+				        "Listing out of order");
+				entries += WINPR_JSON_GetArraySize(
+				    WINPR_JSON_GetObjectItemCaseSensitive(event.get(), "clipboardEntries"));
+			}
+		}
+		require(states < 2000, "The fixture never built a backlog");
+	}
+	void clipboardHolds()
+	{
+		{
+			// Without the opt-in a hold is refused.
+			Connection c;
+			RecordingClipboardHandler handler;
+			c.bridge->setClipboardHandler(&handler);
+			c.command("start", ",\"arguments\":[],\"displaySelections\":[]");
+			c.bridge->state("connected");
+			std::ignore = c.next();
+			c.command("clipboard_hold", ",\"requestId\":\"h0\",\"clipboardOffer\":3");
+			const auto reply = c.next();
+			require(getString(reply.get(), "type") == "clipboard_listing" &&
+			            getString(reply.get(), "requestId") == "h0" &&
+			            getString(reply.get(), "clipboardFailure") == "unavailable",
+			        "Hold accepted without opt-in");
+			require(handler.events.empty(), "Hold reached the clipboard without opt-in");
+			c.bridge->setClipboardHandler(nullptr);
+		}
+		Connection c;
+		RecordingClipboardHandler handler;
+		c.bridge->setClipboardHandler(&handler);
+		c.command("start", ",\"arguments\":[],\"displaySelections\":[],\"clipboardTransfers\":true");
+		eventually([&] { return c.bridge->clipboardTransfersEnabled(); },
+		           "Clipboard transfer option not applied");
+		c.bridge->state("connected");
+		std::ignore = c.next();
+
+		c.command("clipboard_hold", ",\"requestId\":\"h1\",\"clipboardOffer\":0");
+		auto reply = c.next();
+		require(getString(reply.get(), "clipboardFailure") == "unavailable", "Invalid offer held");
+		const std::string receive = ",\"clipboardDestination\":\"/tmp\",\"clipboardHold\":";
+		c.command("clipboard_receive", ",\"requestId\":\"r1\"" + receive + "\"h1\"");
+		requireTransferFailure(c, "r1", "unavailable");
+		c.command("clipboard_receive",
+		          ",\"requestId\":\"r2\"" + receive + "\"h1\",\"clipboardEntry\":-1");
+		requireTransferFailure(c, "r2", "unavailable");
+		// A malformed hold never falls back to receiving the whole offer.
+		c.command("clipboard_receive", ",\"requestId\":\"r3\"" + receive +
+		                                   "7,\"clipboardEntry\":0,\"clipboardOffer\":5");
+		requireTransferFailure(c, "r3", "unavailable");
+		for (const char* selection : { "[]", "3", "null", "[0,-1]", "[0,1.5]", "[0,\"1\"]" })
+		{
+			c.command("clipboard_receive", ",\"requestId\":\"r5\"" + receive +
+			                                   "\"h1\",\"clipboardEntry\":0,\"clipboardSelection\":" +
+			                                   selection);
+			requireTransferFailure(c, "r5", "unavailable");
+		}
+		c.command("clipboard_receive", ",\"requestId\":\"r6\",\"clipboardDestination\":\"/tmp\","
+		                               "\"clipboardOffer\":5,\"clipboardSelection\":[0]");
+		requireTransferFailure(c, "r6", "unavailable");
+		c.command("clipboard_receive", ",\"requestId\":\"r8\",\"clipboardDestination\":\"/tmp\","
+		                               "\"clipboardOffer\":5,\"clipboardEntry\":0");
+		requireTransferFailure(c, "r8", "unavailable");
+
+		c.command("clipboard_hold", ",\"requestId\":\"h1\",\"clipboardOffer\":42");
+		c.command("clipboard_receive",
+		          ",\"requestId\":\"r4\"" + receive + "\"h1\",\"clipboardEntry\":0");
+		c.command("clipboard_receive",
+		          ",\"requestId\":\"r7\"" + receive + "\"h1\",\"clipboardSelection\":[2,0]");
+		c.command("clipboard_release", ",\"requestId\":\"h1\"");
+		eventually(
+		    [&]
+		    {
+			    std::lock_guard lock(handler.mutex);
+			    return handler.events.size() == 4;
+		    },
+		    "Hold commands not forwarded");
+		require(handler.events == std::vector<std::string>{ "hold h1 42", "receive r4 /tmp h1 0",
+		                                                    "select r7 /tmp h1 2 0",
+		                                                    "release h1" },
+		        "Wrong forwarded hold commands");
+		require(handler.received.empty(), "Held receive forwarded as a whole offer");
+
+		SdlClipFileList list;
+		for (size_t x = 0; x < SdlLauncher::clipboardListingPage + 1; x++)
+		{
+			SdlClipFile file;
+			file.path = "folder/" + std::to_string(x);
+			file.size = x;
+			file.modified = 1700000000;
+			list.files.push_back(file);
+		}
+		list.files.front() = {};
+		list.files.front().path = "folder";
+		list.files.front().directory = true;
+		require(c.bridge->sendClipboardListing("h1", list), "Listing not sent");
+		for (size_t offset : { size_t(0), SdlLauncher::clipboardListingPage })
+		{
+			reply = c.next();
+			const auto entries =
+			    WINPR_JSON_GetObjectItemCaseSensitive(reply.get(), "clipboardEntries");
+			require(getString(reply.get(), "type") == "clipboard_listing" &&
+			            getString(reply.get(), "requestId") == "h1" &&
+			            getNumber(reply.get(), "clipboardEntryCount") == list.files.size() &&
+			            getNumber(reply.get(), "clipboardEntryOffset") == offset &&
+			            WINPR_JSON_GetArraySize(entries) ==
+			                std::min(SdlLauncher::clipboardListingPage, list.files.size() - offset),
+			        "Wrong listing page");
+			const auto first = WINPR_JSON_GetArrayItem(entries, 0);
+			const auto directory = WINPR_JSON_GetObjectItemCaseSensitive(first, "directory");
+			if (offset == 0)
+				require(getString(first, "path") == "folder" && WINPR_JSON_IsTrue(directory) &&
+				            !WINPR_JSON_GetObjectItemCaseSensitive(first, "size"),
+				        "Wrong folder entry");
+			else
+				require(getString(first, "path") == "folder/256" && WINPR_JSON_IsFalse(directory) &&
+				            getNumber(first, "size") == 256 &&
+				            getNumber(first, "modified") == 1700000000,
+				        "Wrong file entry");
+		}
+		require(!c.bridge->cancelled(), "Hold commands ended the session");
+		c.bridge->setClipboardHandler(nullptr);
 	}
 	void handshakeCapabilities()
 	{
@@ -871,6 +1131,9 @@ int main()
 		thumbnailBackpressureTeardown();
 		windowGeometryReporting();
 		clipboardTransfers();
+		clipboardProgressBacklog();
+		clipboardListingBacklog();
+		clipboardHolds();
 	}
 	catch (const std::exception& e)
 	{

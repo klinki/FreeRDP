@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../sdl_clip_transfer.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -153,11 +154,47 @@ static void testFileList()
 	CHECK(!list.totalBytes);
 	CHECK(!list.smallEnoughForFinder());
 
+	/* A size of -1 means unknown, and impossible totals are not reported. */
+	const FILEDESCRIPTORW impossible[] = { descriptor("a", false, UINT64_MAX),
+		                                   descriptor("b", false, INT64_MAX),
+		                                   descriptor("c", false, 1) };
+	CHECK(SdlClipFileList::fromDescriptors(impossible, ARRAYSIZE(impossible), list));
+	CHECK(!list.files[0].size && list.files[1].size == static_cast<std::uint64_t>(INT64_MAX));
+	CHECK(!list.totalBytes);
+	CHECK(!list.select({ 1, 2 })->totalBytes);
+
 	for (const char* name : { "..\\evil", "a\\..\\b", "a\\\\b", "a/b", "a\x01" "b", "." })
 	{
 		const FILEDESCRIPTORW unsafe[] = { descriptor(name, false, 1) };
 		CHECK(!SdlClipFileList::fromDescriptors(unsafe, ARRAYSIZE(unsafe), list));
 	}
+}
+
+/* A numbered name must not take the name of another copied file. */
+static void testSameNames()
+{
+	const auto root = makeTemporaryDirectory();
+	const FILEDESCRIPTORW files[] = { descriptor("Report.pdf", false, 3),
+		                              descriptor("Report.pdf", false, 3),
+		                              descriptor("report (2).pdf", false, 3),
+		                              descriptor("Report.pdf", false, 3) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+
+	FakeSource source;
+	source.contents[0] = "one";
+	source.contents[1] = "two";
+	source.contents[2] = "own";
+	source.contents[3] = "six";
+	std::atomic<bool> cancelled{ false };
+	SdlClipTransfer transfer(list, SdlClipTransfer::openDestination(root), source,
+	                         [](const SdlClipProgress&) {}, cancelled);
+	CHECK(transfer.run().phase == SdlClipPhase::Finished);
+	CHECK(readFile(root + "/Report.pdf") == "one");
+	CHECK(readFile(root + "/Report (3).pdf") == "two");
+	CHECK(readFile(root + "/report (2).pdf") == "own");
+	CHECK(readFile(root + "/Report (4).pdf") == "six");
+	removeTree(root);
 }
 
 static void testTransfer()
@@ -192,13 +229,13 @@ static void testTransfer()
 	CHECK(result.completedBytes == *result.totalBytes);
 	CHECK(result.fileCount == 2u);
 	CHECK(result.fileIndex == 2u);
-	CHECK(readFile(root + "/Photos 2/Trip/a.jpg") == "abc");
-	CHECK(readFile(root + "/b 2.bin") == source.contents[3]);
+	CHECK(readFile(root + "/Photos (2)/Trip/a.jpg") == "abc");
+	CHECK(readFile(root + "/b (2).bin") == source.contents[3]);
 	CHECK(readFile(root + "/b.bin") == "keep");
 	CHECK(!hasTemporaryFiles(root));
 
 	struct stat st = {};
-	CHECK(stat((root + "/b 2.bin").c_str(), &st) == 0);
+	CHECK(stat((root + "/b (2).bin").c_str(), &st) == 0);
 	CHECK(st.st_mtimespec.tv_sec == 1577836800);
 
 	CHECK(!reports.empty());
@@ -233,6 +270,7 @@ static void testCancelAndFailure()
 		const auto result = transfer.run();
 		CHECK(result.phase == SdlClipPhase::Cancelled);
 		CHECK(result.failure == SdlClipFailure::None);
+		CHECK(transfer.summary() == "cancelled, file 2 of 2, 10 of 3145738 bytes");
 		CHECK(exists(root + "/one.bin"));  /* complete files are kept */
 		CHECK(!exists(root + "/two.bin")); /* the incomplete one is removed */
 		CHECK(!hasTemporaryFiles(root));
@@ -247,7 +285,9 @@ static void testCancelAndFailure()
 		const auto result = transfer.run();
 		CHECK(result.phase == SdlClipPhase::Failed);
 		CHECK(result.failure == SdlClipFailure::TimedOut);
-		CHECK(exists(root + "/one 2.bin"));
+		CHECK(transfer.summary() ==
+		      "failed (timedOut) while reading a file, file 2 of 2, 10 of 3145738 bytes");
+		CHECK(exists(root + "/one (2).bin"));
 		CHECK(!exists(root + "/two.bin"));
 		CHECK(!hasTemporaryFiles(root));
 	}
@@ -280,14 +320,195 @@ static void testDestination()
 	SdlClipFileList list;
 	FakeSource source;
 	std::atomic<bool> cancelled{ false };
-	SdlClipTransfer transfer(list, -1, source, {}, cancelled);
+	const int missing = SdlClipTransfer::openDestination(root + "/missing");
+	const int error = errno;
+	SdlClipTransfer transfer(list, missing, source, {}, cancelled, error);
 	CHECK(transfer.run().failure == SdlClipFailure::Destination);
+	CHECK(transfer.summary() == "failed (destination) while opening the destination folder: "
+	                            "No such file or directory, 0 bytes");
+
+	/* A folder that cannot be written. The summary names neither it nor the file. */
+	const FILEDESCRIPTORW files[] = { descriptor("secret.bin", false, 3) };
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+	source.contents[0] = "abc";
+	CHECK(chmod((root + "/real").c_str(), 0500) == 0);
+	SdlClipTransfer denied(list, SdlClipTransfer::openDestination(root + "/real"), source, {},
+	                       cancelled);
+	CHECK(denied.run().failure == SdlClipFailure::Destination);
+	CHECK(denied.summary() == "failed (destination) while creating a file: Permission denied, "
+	                          "file 1 of 1, 0 of 3 bytes");
+	CHECK(chmod((root + "/real").c_str(), 0700) == 0);
 	removeTree(root);
+}
+
+static void testSingleFile()
+{
+	SdlClipFileList list;
+	SdlClipFile folder;
+	folder.path = "folder";
+	folder.directory = true;
+	SdlClipFile file;
+	file.path = "folder/sub/b.bin";
+	file.size = 7;
+	file.listIndex = 1;
+	list.files = { folder, file };
+	list.topLevelCount = 1;
+	list.fileCount = 1;
+
+	CHECK(!list.single(0)); /* a folder */
+	CHECK(!list.single(2));
+	const auto single = list.single(1);
+	CHECK(single && single->files.size() == 1);
+	CHECK(single->files.front().path == "b.bin");
+	CHECK(single->files.front().listIndex == 1); /* still the server's index */
+	CHECK(single->topLevelCount == 1 && single->fileCount == 1);
+	CHECK(single->totalBytes && *single->totalBytes == 7);
+
+	list.files[1].size.reset();
+	CHECK(!list.single(1)->totalBytes);
+}
+
+static void testSelection()
+{
+	const std::vector<std::pair<std::string, bool>> entries = {
+		{ "a.zip", false }, { "folder", true }, { "folder/b.bin", false }, { "c.rar", false }
+	};
+	SdlClipFileList list;
+	for (const auto& [path, directory] : entries)
+	{
+		SdlClipFile file;
+		file.path = path;
+		file.directory = directory;
+		file.listIndex = static_cast<std::uint32_t>(list.files.size());
+		if (!directory)
+			file.size = 10 + list.files.size();
+		list.files.push_back(file);
+	}
+
+	CHECK(!list.select({}));
+	CHECK(!list.select(std::vector<std::uint64_t>{ 4 }));
+	const auto one = list.select({ 0 });
+	CHECK(one && one->files.size() == 1 && one->fileCount == 1 && one->topLevelCount == 1);
+	CHECK(one->totalBytes && *one->totalBytes == 10);
+
+	/* In the order of the list, each once, and below their folders. */
+	const auto several = list.select({ 3, 2, 1, 3 });
+	CHECK(several && several->files.size() == 3);
+	CHECK(several->files[0].path == "folder" && several->files[1].path == "folder/b.bin");
+	CHECK(several->files[2].path == "c.rar" && several->files[2].listIndex == 3);
+	CHECK(several->fileCount == 2 && several->topLevelCount == 2);
+	CHECK(several->totalBytes && *several->totalBytes == 25);
+
+	list.files[3].size.reset();
+	const std::vector<std::uint64_t> unknown = { 2, 3 };
+	CHECK(!list.select(unknown)->totalBytes);
+	CHECK(list.select({ 2 })->totalBytes.has_value());
+}
+
+/* Entries of one folder share names. Only a case-sensitive folder can look like this. */
+static void testNestedNames()
+{
+	const auto root = makeTemporaryDirectory();
+	const FILEDESCRIPTORW files[] = { descriptor("Dir", true),
+		                              descriptor("Dir\\a", false, 3),
+		                              descriptor("Dir\\a", false, 3),
+		                              descriptor("Dir\\a (2)", false, 3),
+		                              descriptor("Dir\\a", true),
+		                              descriptor("Dir\\a\\in.txt", false, 3),
+		                              descriptor("a", false, 3) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+	CHECK(list.hasSameNames());
+
+	FakeSource source;
+	source.contents[1] = "one";
+	source.contents[2] = "two";
+	source.contents[3] = "own";
+	source.contents[5] = "sub";
+	source.contents[6] = "top";
+	std::atomic<bool> cancelled{ false };
+	SdlClipTransfer transfer(list, SdlClipTransfer::openDestination(root), source,
+	                         [](const SdlClipProgress&) {}, cancelled);
+	CHECK(transfer.run().phase == SdlClipPhase::Finished);
+	CHECK(readFile(root + "/Dir/a") == "one");
+	CHECK(readFile(root + "/Dir/a (3)") == "two");
+	CHECK(readFile(root + "/Dir/a (2)") == "own");
+	CHECK(readFile(root + "/Dir/a (4)/in.txt") == "sub");
+	CHECK(readFile(root + "/a") == "top");
+	removeTree(root);
+}
+
+/* A program may list what is in a folder without the folder. */
+static void testImpliedFolders()
+{
+	const FILEDESCRIPTORW files[] = { descriptor("implied\\a", false, 3),
+		                              descriptor("implied\\b\\c", false, 3),
+		                              descriptor("listed", true),
+		                              descriptor("listed\\d", false, 3),
+		                              descriptor("e", false, 3) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+	CHECK(list.topLevelCount == 3 && list.fileCount == 4);
+	CHECK(!list.hasSameNames());
+
+	const FILEDESCRIPTORW same[] = { descriptor("Report.pdf", false, 3),
+		                             descriptor("report.PDF", false, 3) };
+	CHECK(SdlClipFileList::fromDescriptors(same, ARRAYSIZE(same), list));
+	CHECK(list.hasSameNames());
+#if defined(__APPLE__)
+	/* "é" as one character and as two, and another case. */
+	const FILEDESCRIPTORW accents[] = { descriptor("R\xc3\xa9sum\xc3\xa9.pdf", false, 3),
+		                                descriptor("re\xcc\x81sume\xcc\x81.pdf", false, 3) };
+	CHECK(SdlClipFileList::fromDescriptors(accents, ARRAYSIZE(accents), list));
+	CHECK(list.hasSameNames());
+	const FILEDESCRIPTORW cases[] = { descriptor("\xc5\x98" "eka", false, 3),
+		                              descriptor("\xc5\x99" "EKA", false, 3) };
+	CHECK(SdlClipFileList::fromDescriptors(cases, ARRAYSIZE(cases), list));
+	CHECK(list.hasSameNames());
+#endif
+	const FILEDESCRIPTORW unlike[] = { descriptor("re\xcc\x81sume.pdf", false, 3),
+		                               descriptor("resume.pdf", false, 3) };
+	CHECK(SdlClipFileList::fromDescriptors(unlike, ARRAYSIZE(unlike), list));
+	CHECK(!list.hasSameNames());
+}
+
+/* Cancel during the last read must not leave the file behind. */
+static void testCancelDuringLastRead()
+{
+	const auto root = makeTemporaryDirectory();
+	const FILEDESCRIPTORW files[] = { descriptor("a", false, 3) };
+	SdlClipFileList list;
+	CHECK(SdlClipFileList::fromDescriptors(files, ARRAYSIZE(files), list));
+
+	std::atomic<bool> cancelled{ false };
+	struct CancellingSource : FakeSource
+	{
+		std::atomic<bool>* cancelled = nullptr;
+		Status read(std::uint32_t listIndex, std::uint64_t offset, std::uint32_t length,
+		            std::vector<std::uint8_t>& data) override
+		{
+			*cancelled = true;
+			return FakeSource::read(listIndex, offset, length, data);
+		}
+	} source;
+	source.contents[0] = "abc";
+	source.cancelled = &cancelled;
+	SdlClipTransfer transfer(list, SdlClipTransfer::openDestination(root), source,
+	                         [](const SdlClipProgress&) {}, cancelled);
+	CHECK(transfer.run().phase == SdlClipPhase::Cancelled);
+	CHECK(access((root + "/a").c_str(), F_OK) != 0);
+	CHECK(rmdir(root.c_str()) == 0); /* nothing is left */
 }
 
 int main()
 {
 	testFileList();
+	testSingleFile();
+	testSelection();
+	testSameNames();
+	testNestedNames();
+	testImpliedFolders();
+	testCancelDuringLastRead();
 	testTransfer();
 	testCancelAndFailure();
 	testDestination();

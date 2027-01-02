@@ -40,7 +40,9 @@
 #include <optional>
 
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
+#include <mutex>
 #include "sdl_clip_transfer.hpp"
+#include "sdl_clip_upload.hpp"
 class SdlClipReceiver;
 #endif
 
@@ -166,6 +168,7 @@ class sdlClip
 	std::atomic<bool> _sync = false;
 	HANDLE _event = nullptr;
 	Uint64 _last_timestamp = 0;
+	bool _format_list_sent = false; /* on the current channel */
 
 	std::vector<CliprdrFormat> _serverFormats;
 	CriticalSection _lock;
@@ -175,17 +178,36 @@ class sdlClip
 	 * timeout also occupies the wire slot until its untagged response arrives
 	 * or SdlFileOffer::lateReplyLimit passes. */
 	SdlFileOffer _file_offer;
+	/* The launcher opted in to clipboard transfers: file offers wait for their descriptors and
+	 * the clipboard data is locked. Otherwise the file context offers files on its own. Set
+	 * when the channel opens. */
+	std::atomic<bool> _transfers{ false };
 #if defined(WITH_SDL_LAUNCHER_BRIDGE)
 	friend class SdlClipReceiver;
 	/* Stores and announces the file list of a published offer, unless superseded. */
 	void publishOffer(const SdlClipFileList* list, bool inFinder, std::uint64_t generation);
-	void withdrawOffer(); /* caller holds _lock */
+	void setOfferGeneration(); /* caller holds _lock */
+	void withdrawOffer();      /* caller holds _lock */
+	/* The hold ID of remote files on the macOS pasteboard, from any session. Main thread only. */
+	[[nodiscard]] static std::optional<std::string> remoteFilesOnPasteboard();
 	std::unique_ptr<SdlClipReceiver> _receiver;
 	/* guarded by _lock: the file list of the current remote offer, for receive requests */
 	std::optional<SdlClipFileList> _offer_list;
 	std::uint64_t _announced_offer = 0;
 	/* Changes with every remote clipboard change; read by the receive worker. */
 	std::atomic<std::uint64_t> _offer_generation{ 0 };
+	SdlOfferHistory _offer_history;
+	/* Called on the channel thread while the server pastes local files. */
+	static BOOL localFileAllowed(void* userdata, UINT32 clipDataId, UINT32 listIndex, UINT64 offset);
+	void cancelUpload(const std::string& id);
+	/* Whether the copied files were refused. Reports a refusal by the last listing. */
+	/* The file list for the server, in its wire format. Null when it gets none. */
+	[[nodiscard]] std::shared_ptr<BYTE> listLocalFiles(const char* uris, size_t size,
+	                                                   uint32_t& len);
+	static void localFileRead(void* userdata, const CLIPRDR_LOCAL_FILE_READ* read);
+	static void localFilesUnlocked(void* userdata, UINT32 clipDataId);
+	std::mutex _upload_lock;
+	SdlClipUpload _upload; /* guarded by _upload_lock */
 #endif
 
 	struct cache_entry

@@ -711,8 +711,10 @@ static UINT cliprdr_client_format_list(CliprdrClientContext* context,
 	CLIPRDR_FORMAT_LIST filterList = cliprdr_filter_format_list(
 	    formatList, mask, CLIPRDR_FLAG_LOCAL_TO_REMOTE | CLIPRDR_FLAG_LOCAL_TO_REMOTE_FILES);
 
-	/* Allow initial format list from monitor ready, but ignore later attempts */
-	if ((filterList.numFormats == 0) && cliprdr->initialFormatListSent)
+	/* Allow initial format list from monitor ready, but ignore later ones that only the filter
+	 * emptied. A client that passes an empty list wants the server clipboard emptied. */
+	if ((filterList.numFormats == 0) && (formatList->numFormats > 0) &&
+	    cliprdr->initialFormatListSent)
 	{
 		cliprdr_free_format_list(&filterList);
 		return CHANNEL_RC_OK;

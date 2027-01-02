@@ -16,6 +16,22 @@ bool SdlLauncher::useAccessoryActivationPolicy()
 	return false;
 }
 
+std::optional<std::string> SdlLauncher::pasteboardRemoteFiles()
+{
+	@autoreleasepool
+	{
+		// The launcher adds this type when it offers remote files to macOS applications.
+		NSPasteboardType marker = @"app.sheltie.remote-files";
+		NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];
+		if (![[pasteboard types] containsObject:marker])
+			return std::nullopt;
+		NSData* data = [pasteboard dataForType:marker];
+		if ([data length] == 0)
+			return std::string();
+		return std::string(static_cast<const char*>([data bytes]), [data length]);
+	}
+}
+
 void SdlLauncher::activateAccessorySession()
 {
 	if ([NSThread isMainThread] &&
