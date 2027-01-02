@@ -339,6 +339,17 @@ int TestClientClipboardFiles(int argc, char* argv[])
 		CHECK(strcmp(last_name, invalid[x]) == 0);
 		CHECK(unlink(at(name)) == 0);
 	}
+	/* A space at the end is a problem for folders only. */
+	CHECK(mkdir(at("names/space "), 0700) == 0);
+	CHECK(list_files(file, 7, uris, 0) == 0);
+	CHECK(last_error == CLIPRDR_LOCAL_FILES_INVALID_NAME && strcmp(last_name, "space ") == 0);
+	(void)snprintf(other, sizeof(other), "file://%s/", at("names/space%20"));
+	CHECK(list_files(file, 7, other, 0) == 0);
+	CHECK(last_error == CLIPRDR_LOCAL_FILES_INVALID_NAME && strcmp(last_name, "space ") == 0);
+	CHECK(rmdir(at("names/space ")) == 0);
+	CHECK(mkdir(at("names/a space"), 0700) == 0 && create_file("names/space "));
+	CHECK(list_files(file, 7, uris, 0) == 4);
+	CHECK(rmdir(at("names/a space")) == 0 && unlink(at("names/space ")) == 0);
 	/* The custom icon of a folder is left out. */
 	CHECK(create_file("names/Icon\r"));
 	CHECK(list_files(file, 7, uris, 0) == 2);

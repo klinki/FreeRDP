@@ -396,7 +396,7 @@ event arrives. Within a paste Windows leaves well under a second between two rea
 Files that cannot be pasted are not offered to the server, and one `clipboard_upload` event
 with the phase `failed` gives the reason in `failure`: `tooManyFiles` for more than 50,000
 files and folders, `tooSlow` when listing them took longer than 5 seconds, `invalidName` for a
-name Windows does not allow, `pathTooLong` for a path of 260 characters or more, counted from
+name Windows does not allow, which includes a space at the end of a folder name, `pathTooLong` for a path of 260 characters or more, counted from
 the copied item, and `unreadable` for a file or folder the client cannot read. With the last
 three, `fileName` holds its name without its folder.
 The server asks for the list several times. The client refuses without listing the files

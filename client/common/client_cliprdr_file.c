@@ -3255,10 +3255,14 @@ static CLIPRDR_LOCAL_FILES_ERROR refuse_local_file(const LocalListing* list, con
 }
 
 /* ValidFileNameComponent accepts some names Windows cannot create. */
-static BOOL is_windows_name(const char* name)
+static BOOL is_windows_name(const char* name, BOOL directory)
 {
 	const size_t length = strlen(name);
 	if ((length == 0) || (name[length - 1] == '.'))
+		return FALSE;
+	/* Windows drops a space at the end. Explorer then does not find the folder it created, and
+	 * nothing inside arrives. A file only loses the space. */
+	if (directory && (name[length - 1] == ' '))
 		return FALSE;
 	for (size_t x = 0; x < length; x++)
 	{
@@ -3285,7 +3289,7 @@ static CLIPRDR_LOCAL_FILES_ERROR list_local_entry(LocalListing* list, const char
 
 	if (list->maxEntries && (list->count >= list->maxEntries))
 		return CLIPRDR_LOCAL_FILES_TOO_MANY;
-	if (!is_windows_name(name))
+	if (!is_windows_name(name, S_ISDIR(info->st_mode)))
 		return refuse_local_file(list, name, CLIPRDR_LOCAL_FILES_INVALID_NAME);
 	const SSIZE_T length = ConvertUtf8ToWChar(&path[relative], nullptr, 0);
 	if ((length <= 0) || ((size_t)length >= ARRAYSIZE(((FILEDESCRIPTORW*)nullptr)->cFileName)))
