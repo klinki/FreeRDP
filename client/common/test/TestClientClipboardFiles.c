@@ -2,6 +2,7 @@
 /* The server asks for local files by their index in the list it got. That index must always name
  * the same file, and the list must not lead out of what was copied. */
 #include <stdio.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -52,6 +53,32 @@ static BOOL replace_file(const char* name, const char* text)
 		return FALSE;
 	(void)fputs(text, fp);
 	return fclose(fp) == 0;
+}
+
+/* Writes into the file itself, unlike replace_file. */
+static BOOL change_file(const char* name, const char* text)
+{
+	FILE* fp = fopen(at(name), "w");
+	if (!fp)
+		return FALSE;
+	(void)fputs(text, fp);
+	return fclose(fp) == 0;
+}
+
+/* Whether this process has the file open. */
+static BOOL is_open(const char* name)
+{
+	struct stat wanted = WINPR_C_ARRAY_INIT;
+	if (stat(at(name), &wanted) != 0)
+		return FALSE;
+	for (int fd = 0; fd < 20000; fd++)
+	{
+		struct stat info = WINPR_C_ARRAY_INIT;
+		if ((fstat(fd, &info) == 0) && (info.st_dev == wanted.st_dev) &&
+		    (info.st_ino == wanted.st_ino))
+			return TRUE;
+	}
+	return FALSE;
 }
 
 static char answer[64];
@@ -166,6 +193,9 @@ int TestClientClipboardFiles(int argc, char* argv[])
 	cliprdr.ClientFileContentsResponse = contents_response;
 	CHECK(cliprdr_file_context_init(file, &cliprdr));
 
+	/* First without open files, as for those beyond the limit. */
+	cliprdr_file_context_set_local_file_holding(file, 0, 120000);
+
 	CHECK(mkdir(at("folder"), 0700) == 0 && mkdir(at("folder/inner"), 0700) == 0);
 	CHECK(mkdir(at("outside"), 0700) == 0 && mkdir(at("folder/empty"), 0700) == 0);
 	CHECK(create_file("outside/secret") && create_file("folder/a") && create_file("folder/b"));
@@ -223,13 +253,16 @@ int TestClientClipboardFiles(int argc, char* argv[])
 	CHECK(list_files(file, 5, other, 0) == 0);
 	CHECK(last_error == CLIPRDR_LOCAL_FILES_FAILED && last_name[0] == '\0');
 	CHECK(create_file("changing/b"));
-	CHECK(strcmp(read_file(&cliprdr, 5, (UINT32)b, 0, 50), "changing/b") == 0);
+	CHECK(!read_file(&cliprdr, 5, (UINT32)b, 0, 50)); /* not the file that was listed */
 	CHECK(strcmp(read_file(&cliprdr, 5, (UINT32)c, 0, 50), "changing/c") == 0);
+	cliprdr_file_context_set_local_file_holding(file, 0, 0); /* b stays unread */
+	usleep(50000);
 	CHECK(list_files(file, 5, uris, 0) == 0);
 	CHECK(last_error == CLIPRDR_LOCAL_FILES_INVALID_NAME);
 	CHECK(index_of(file, 5, at("changing/c")) == c); /* a refusal keeps the last list */
 	CHECK(unlink(at("changing/not:allowed")) == 0);
 	CHECK(list_files(file, 5, uris, 0) == 4);
+	cliprdr_file_context_set_local_file_holding(file, 0, 120000);
 
 	/* The next lock has its own list. */
 	CHECK(cliprdr.ServerLockClipboardData(&cliprdr, &second) == CHANNEL_RC_OK);
@@ -242,8 +275,21 @@ int TestClientClipboardFiles(int argc, char* argv[])
 	CHECK(strcmp(read_file(&cliprdr, 6, 0, 3, 3), "der") == 0);
 	CHECK(rename(at("folder/b"), at("kept")) == 0 && replace_file("folder/b", "different"));
 	CHECK(!read_file(&cliprdr, 6, 0, 6, 3));
-	CHECK(strcmp(read_file(&cliprdr, 6, 0, 0, 4), "diff") == 0);
-	CHECK(strcmp(read_file(&cliprdr, 6, 0, 4, 50), "erent") == 0);
+	CHECK(!read_file(&cliprdr, 6, 0, 0, 4));
+	CHECK(rename(at("kept"), at("folder/b")) == 0);
+	CHECK(strcmp(read_file(&cliprdr, 6, 0, 0, 50), "folder/b") == 0);
+
+	/* Also when it was replaced before the first read, by a file or a link. */
+	(void)snprintf(uris, sizeof(uris), "file://%s", at("single"));
+	CHECK(create_file("single"));
+	CHECK(list_files(file, 6, uris, 0) == 1);
+	CHECK(replace_file("single.new", "longer than before"));
+	CHECK(rename(at("single.new"), at("single")) == 0);
+	CHECK(!read_file(&cliprdr, 6, 0, 0, 50));
+	CHECK(list_files(file, 6, uris, 0) == 1);
+	CHECK(unlink(at("single")) == 0 && symlink(at("outside/secret"), at("single")) == 0);
+	CHECK(!read_file(&cliprdr, 6, 0, 0, 50));
+	CHECK(unlink(at("single")) == 0);
 
 	/* A link that replaced a file, a folder on the way or the copied folder is not followed. */
 	(void)snprintf(uris, sizeof(uris), "file://%s", at("folder"));
@@ -253,10 +299,10 @@ int TestClientClipboardFiles(int argc, char* argv[])
 	CHECK((a > 0) && (inner > 0));
 	CHECK(strcmp(read_file(&cliprdr, 6, (UINT32)inner, 0, 50), "folder/inner/c") == 0);
 	CHECK(!read_file(&cliprdr, 6, 0, 0, 50)); /* a folder */
-	CHECK(unlink(at("folder/a")) == 0);
+	CHECK(rename(at("folder/a"), at("kept")) == 0);
 	CHECK(symlink(at("outside/secret"), at("folder/a")) == 0);
 	CHECK(!read_file(&cliprdr, 6, (UINT32)a, 0, 50));
-	CHECK(unlink(at("folder/a")) == 0 && create_file("folder/a"));
+	CHECK(unlink(at("folder/a")) == 0 && rename(at("kept"), at("folder/a")) == 0);
 	CHECK(strcmp(read_file(&cliprdr, 6, (UINT32)a, 0, 50), "folder/a") == 0);
 	CHECK(create_file("outside/c"));
 	CHECK(rename(at("folder/inner"), at("moved")) == 0);
@@ -335,9 +381,83 @@ int TestClientClipboardFiles(int argc, char* argv[])
 		CHECK(last_error == CLIPRDR_LOCAL_FILES_UNREADABLE && strcmp(last_name, "locked") == 0);
 	}
 	CHECK(chmod(at("private/locked"), 0700) == 0);
+	CHECK(create_file("private/no access") && chmod(at("private/no access"), 0) == 0);
+	(void)snprintf(other, sizeof(other), "file://%s", at("private/no access"));
+	if (geteuid() != 0)
+	{
+		CHECK(list_files(file, 7, uris, 0) == 0);
+		CHECK(last_error == CLIPRDR_LOCAL_FILES_UNREADABLE && strcmp(last_name, "no access") == 0);
+		CHECK(list_files(file, 7, other, 0) == 0);
+		CHECK(last_error == CLIPRDR_LOCAL_FILES_UNREADABLE && strcmp(last_name, "no access") == 0);
+	}
 	(void)snprintf(uris, sizeof(uris), "file://%s", at("missing"));
 	CHECK(list_files(file, 7, uris, 0) == 0);
 	CHECK(last_error == CLIPRDR_LOCAL_FILES_UNREADABLE && strcmp(last_name, "missing") == 0);
+
+	/* Files that stay open. The server gets what was listed, whatever happens to the file. */
+	CHECK(mkdir(at("held"), 0700) == 0 && create_file("held/saved") && create_file("held/gone"));
+	CHECK(create_file("held/linked") && create_file("held/longer") && create_file("held/shorter"));
+	(void)snprintf(uris, sizeof(uris), "file://%s", at("held"));
+	cliprdr_file_context_set_local_file_holding(file, 100, 120000);
+	CHECK(list_files(file, 7, uris, 0) == 6);
+	const UINT32 saved = (UINT32)index_of(file, 7, at("held/saved"));
+	const UINT32 gone = (UINT32)index_of(file, 7, at("held/gone"));
+	const UINT32 linked = (UINT32)index_of(file, 7, at("held/linked"));
+	const UINT32 longer = (UINT32)index_of(file, 7, at("held/longer"));
+	const UINT32 shorter = (UINT32)index_of(file, 7, at("held/shorter"));
+	CHECK(is_open("held/saved") && is_open("held/linked") && is_open("held/longer"));
+	CHECK(strcmp(read_file(&cliprdr, 7, saved, 0, 5), "held/") == 0);
+	CHECK(replace_file("saved.new", "something longer"));
+	CHECK(rename(at("saved.new"), at("held/saved")) == 0);
+	CHECK(strcmp(read_file(&cliprdr, 7, saved, 5, 50), "saved") == 0);
+	CHECK(unlink(at("held/gone")) == 0);
+	CHECK(strcmp(read_file(&cliprdr, 7, gone, 0, 50), "held/gone") == 0);
+	CHECK(unlink(at("held/linked")) == 0);
+	CHECK(symlink(at("outside/secret"), at("held/linked")) == 0);
+	CHECK(strcmp(read_file(&cliprdr, 7, linked, 0, 50), "held/linked") == 0);
+	/* Changed in place: never more than the server expects, and not less either. */
+	CHECK(change_file("held/longer", "held/LONGER and more"));
+	CHECK(strcmp(read_file(&cliprdr, 7, longer, 0, 5), "held/") == 0);
+	CHECK(is_open("held/longer"));
+	CHECK(strcmp(read_file(&cliprdr, 7, longer, 5, 50), "LONGER") == 0);
+	CHECK(!is_open("held/longer")); /* read to its end */
+	CHECK(change_file("held/shorter", "held"));
+	CHECK(!read_file(&cliprdr, 7, shorter, 0, 50));
+
+	/* Beyond the limit, a file is not kept open. */
+	const CLIPRDR_LOCK_CLIPBOARD_DATA fourth = { .clipDataId = 8 };
+	const CLIPRDR_UNLOCK_CLIPBOARD_DATA unlock = { .clipDataId = 8 };
+	CHECK(mkdir(at("two"), 0700) == 0 && create_file("two/a") && create_file("two/b"));
+	(void)snprintf(uris, sizeof(uris), "file://%s", at("two"));
+	CHECK(cliprdr.ServerLockClipboardData(&cliprdr, &fourth) == CHANNEL_RC_OK);
+	cliprdr_file_context_set_local_file_holding(file, 1, 120000);
+	CHECK(list_files(file, 8, uris, 0) == 3);
+	CHECK(is_open("two/a") != is_open("two/b"));
+
+	/* The server unlocks the list, or stops reading without telling. */
+	CHECK(cliprdr.ServerUnlockClipboardData(&cliprdr, &unlock) == CHANNEL_RC_OK);
+	CHECK(!is_open("two/a") && !is_open("two/b"));
+	(void)cliprdr_file_context_uninit(file, &cliprdr);
+	cliprdr_file_context_free(file); /* does not wait for the files of the other lists */
+	file = cliprdr_file_context_new(nullptr);
+	CHECK(file && cliprdr_file_context_init(file, &cliprdr));
+	cliprdr_file_context_set_local_file_holding(file, 100, 500);
+	CHECK(cliprdr.ServerLockClipboardData(&cliprdr, &fourth) == CHANNEL_RC_OK);
+	for (int x = 0; x < 2; x++)
+	{
+		CHECK(list_files(file, 8, uris, 0) == 3);
+		const UINT32 first_file = (UINT32)index_of(file, 8, at("two/a"));
+		for (UINT32 y = 0; y < 4; y++)
+		{
+			usleep(200000);
+			CHECK(strncmp(read_file(&cliprdr, 8, first_file, y, 1), &"two/a"[y], 1) == 0);
+		}
+		CHECK(is_open("two/a") && is_open("two/b"));
+		usleep(1000000);
+		CHECK(!is_open("two/a") && !is_open("two/b"));
+		CHECK(strcmp(read_file(&cliprdr, 8, first_file, 4, 1), "a") == 0);
+		usleep(600000); /* or the next request repeats this list */
+	}
 
 	rc = 0;
 fail:

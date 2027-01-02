@@ -455,6 +455,21 @@ static void testImpliedFolders()
 		                             descriptor("report.PDF", false, 3) };
 	CHECK(SdlClipFileList::fromDescriptors(same, ARRAYSIZE(same), list));
 	CHECK(list.hasSameNames());
+#if defined(__APPLE__)
+	/* "é" as one character and as two, and another case. */
+	const FILEDESCRIPTORW accents[] = { descriptor("R\xc3\xa9sum\xc3\xa9.pdf", false, 3),
+		                                descriptor("re\xcc\x81sume\xcc\x81.pdf", false, 3) };
+	CHECK(SdlClipFileList::fromDescriptors(accents, ARRAYSIZE(accents), list));
+	CHECK(list.hasSameNames());
+	const FILEDESCRIPTORW cases[] = { descriptor("\xc5\x98" "eka", false, 3),
+		                              descriptor("\xc5\x99" "EKA", false, 3) };
+	CHECK(SdlClipFileList::fromDescriptors(cases, ARRAYSIZE(cases), list));
+	CHECK(list.hasSameNames());
+#endif
+	const FILEDESCRIPTORW unlike[] = { descriptor("re\xcc\x81sume.pdf", false, 3),
+		                               descriptor("resume.pdf", false, 3) };
+	CHECK(SdlClipFileList::fromDescriptors(unlike, ARRAYSIZE(unlike), list));
+	CHECK(!list.hasSameNames());
 }
 
 /* Cancel during the last read must not leave the file behind. */

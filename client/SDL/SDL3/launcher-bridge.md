@@ -300,8 +300,14 @@ links inside a copied folder are skipped, and their number is logged at INFO: th
 out of the folder or back into it. So are pipes, devices, and the file in which macOS keeps a
 custom folder icon. A link that was copied itself stands for its target.
 
-Reads open a file without following a link that took its place, or that of a folder around it,
-after the listing. A read that continues a file fails when another file has its name by then.
+Listing opens each file, which refuses files without read permission. Up to 5,000 files of a list
+stay open, so the server gets what was listed also when an app replaces a file by saving it, or
+when it is deleted. Each is closed once the server has read it to its end, when the server unlocks
+the list, or two minutes after the last read. A file beyond that limit, or one that is only in
+iCloud, is opened again for each read. That fails when it is no longer the same file, and does not
+follow a link that took the place of a folder around it. A file changed in place is read as it is
+then: never beyond the size in the list, and the read fails when it became shorter.
+
 While the server still reads files of a list, another request for the same copy gets the same
 list, also when the folder changed meanwhile, and a request for other files under the same
 lock is refused. The server counts as reading until it has read every file to its end, or for
@@ -312,7 +318,7 @@ two minutes after its last read, because it does not announce the end of a paste
 A client advertising `clipboard_transfer_v1` accepts the optional boolean
 `start.clipboardTransfers`. When true, only offers of at most 256 entries and
 16 MiB whose file sizes are all known go to the pasteboard, and only when no two entries have
-the same path apart from upper and lower case, because Finder would get one file for both.
+the same path apart from upper and lower case and the way accents are encoded, because Finder would get one file for both.
 Other offers are announced to the launcher instead, which can receive them into a folder.
 
 Each remote clipboard change produces a `clipboard_files` event. A file offer

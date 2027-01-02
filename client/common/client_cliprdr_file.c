@@ -28,6 +28,7 @@
 #ifndef _WIN32
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -73,6 +74,10 @@
 
 #define NO_CLIP_DATA_ID (UINT64_C(1) << 32)
 #define WIN32_FILETIME_TO_UNIX_EPOCH INT64_C(11644473600)
+
+/* How long a paste can go without a read and still count as running. The server does not tell
+ * when a paste ends, and the user may have to answer a question first. In milliseconds. */
+static const UINT32 local_paste_silence = 120000;
 
 #ifdef WITH_DEBUG_CLIPRDR
 #define DEBUG_CLIPRDR(log, ...) WLog_Print(log, WLOG_DEBUG, __VA_ARGS__)
@@ -163,7 +168,9 @@ typedef struct
 	BOOL finished;   /* the server read it to its end */
 	size_t relative; /* where the name the server knows starts in name */
 	INT64 modified;  /* seconds since the Unix epoch */
-	UINT64 device;   /* identify the file the server started to read */
+	BOOL held;       /* open since it was listed, as fd */
+	int fd;
+	UINT64 device; /* identify the file that was listed */
 	UINT64 inode;
 	UINT64 rootDevice; /* identify the copied folder it is in */
 	UINT64 rootInode;
@@ -176,6 +183,7 @@ typedef struct
 	size_t count;
 	BYTE hash[WINPR_SHA256_DIGEST_LENGTH]; /* of the URI list, for listed files */
 	size_t unfinished;                     /* listed files the server did not read to the end */
+	UINT64 listed;                         /* tick count */
 	UINT64 lastRead;                       /* tick count, 0 before the first read */
 	CliprdrLocalFile* files;
 	CliprdrFileContext* context;
@@ -242,6 +250,13 @@ struct cliprdr_file_context
 	cliprdr_local_file_read_fn local_read;
 	cliprdr_local_files_unlocked_fn local_unlocked;
 	void* local_userdata;
+
+	/* Listed files that stay open. The thread closes those the server stopped reading. */
+	size_t hold_limit;
+	UINT32 hold_silence;
+	HANDLE hold_thread;
+	HANDLE hold_stop;
+	BOOL hold_thread_done; /* guarded by the lock of local_streams */
 	wLog* log;
 	void* clipboard;
 	CliprdrClientContext* context;
@@ -1888,12 +1903,31 @@ static CliprdrLocalFile* file_info_for_request(CliprdrFileContext* file, UINT32 
 	return nullptr;
 }
 
+static void release_held_file(CliprdrLocalFile* f)
+{
 #ifndef _WIN32
-/* Opens a listed file. Anything inside a copied folder, or that folder itself, may have become a
- * link since, which could lead anywhere. Only the path of the copied item may contain links. */
+	if (f->held)
+		(void)close(f->fd);
+#endif
+	f->held = FALSE;
+}
+
+#ifndef _WIN32
+/* Opens a listed file again, which must still be the one that was listed. Anything inside a copied
+ * folder, or that folder itself, may have become a link since, which could lead anywhere. Only the
+ * path of the copied item may contain links. */
 static FILE* open_listed_file(const CliprdrLocalFile* f)
 {
 	int fd = -1;
+	if (f->held)
+	{
+		fd = fcntl(f->fd, F_DUPFD_CLOEXEC, 0);
+		FILE* held = (fd >= 0) ? fdopen(fd, "rb") : nullptr;
+		if (!held && (fd >= 0))
+			(void)close(fd);
+		return held;
+	}
+
 	char* path = _strdup(f->name);
 	if (!path)
 		return nullptr;
@@ -1930,10 +1964,12 @@ static FILE* open_listed_file(const CliprdrLocalFile* f)
 	if (fd < 0)
 		return nullptr;
 
-	if ((fstat(fd, &info) != 0) || !S_ISREG(info.st_mode))
+	if ((fstat(fd, &info) != 0) || !S_ISREG(info.st_mode) || ((UINT64)info.st_dev != f->device) ||
+	    ((UINT64)info.st_ino != f->inode))
 	{
+		WLog_Print(f->context->log, WLOG_WARN, "a local file was replaced after it was listed");
 		(void)close(fd);
-		errno = EINVAL;
+		errno = ENOENT;
 		return nullptr;
 	}
 	FILE* fp = fdopen(fd, "rb");
@@ -1941,31 +1977,15 @@ static FILE* open_listed_file(const CliprdrLocalFile* f)
 		(void)close(fd);
 	return fp;
 }
-
-/* Each read opens the file again. Another file under the same name must not continue it. */
-static BOOL is_same_file(CliprdrFileContext* file, CliprdrLocalFile* f, UINT64 offset)
-{
-	struct stat info = WINPR_C_ARRAY_INIT;
-	if (fstat(fileno(f->fp), &info) != 0)
-		return FALSE;
-	const UINT64 device = (UINT64)info.st_dev;
-	const UINT64 inode = (UINT64)info.st_ino;
-	if (offset == 0)
-	{
-		f->device = device;
-		f->inode = inode;
-	}
-	if ((f->device == device) && (f->inode == inode))
-		return TRUE;
-	WLog_Print(file->log, WLOG_WARN, "a local file was replaced while the server read it");
-	return FALSE;
-}
 #endif
 
 static void note_listed_read(CliprdrLocalStream* stream, CliprdrLocalFile* f, UINT64 end)
 {
 	stream->lastRead = GetTickCount64();
-	if (!f->finished && (end >= (UINT64)f->size))
+	if (end < (UINT64)f->size)
+		return;
+	release_held_file(f);
+	if (!f->finished)
 	{
 		f->finished = TRUE;
 		if (stream->unfinished > 0)
@@ -2053,9 +2073,9 @@ static UINT cliprdr_file_context_server_file_size_request(
 			res = cliprdr_file_context_send_file_contents_failure(file, fileContentsRequest);
 		else
 		{
-			const INT64 size = _ftelli64(rfile->fp);
-			if (!rfile->listed)
-				rfile->size = size;
+			/* A listed file keeps the size the server knows. */
+			const INT64 size = rfile->listed ? rfile->size : _ftelli64(rfile->fp);
+			rfile->size = size;
 			cliprdr_local_file_try_close(rfile, res, 0, 0);
 
 			res = cliprdr_file_context_send_contents_response(file, fileContentsRequest, &size,
@@ -2088,11 +2108,6 @@ static UINT cliprdr_file_context_server_file_range_request(
 	if (!rfile)
 		goto fail;
 
-#ifndef _WIN32
-	if (rfile->listed && !is_same_file(file, rfile, offset))
-		goto fail;
-#endif
-
 	if (_fseeki64(rfile->fp, WINPR_ASSERTING_INT_CAST(int64_t, offset), SEEK_SET) < 0)
 		goto fail;
 
@@ -2101,7 +2116,21 @@ static UINT cliprdr_file_context_server_file_range_request(
 		goto fail;
 
 	{
-		const size_t r = fread(data, 1, fileContentsRequest->cbRequested, rfile->fp);
+		size_t wanted = fileContentsRequest->cbRequested;
+		if (rfile->listed)
+		{
+			/* The server was told this size. It must not get more, and less would go unnoticed. */
+			const UINT64 size = (UINT64)rfile->size;
+			const UINT64 left = (offset < size) ? size - offset : 0;
+			if (wanted > left)
+				wanted = (size_t)left;
+		}
+		const size_t r = fread(data, 1, wanted, rfile->fp);
+		if (rfile->listed && (r < wanted))
+		{
+			WLog_Print(file->log, WLOG_WARN, "a local file is shorter than when it was listed");
+			goto fail;
+		}
 		const UINT rc =
 		    cliprdr_file_context_send_contents_response(file, fileContentsRequest, data, r);
 		free(data);
@@ -2692,6 +2721,15 @@ void cliprdr_file_session_terminate(CliprdrFileContext* file, BOOL stop_thread)
 		WLog_Print(file->log, WLOG_WARN, "winpr_PathFileExists(%s) failed", file->path);
 }
 
+static void join_hold_thread(CliprdrFileContext* file)
+{
+	if (!file->hold_thread)
+		return;
+	(void)WaitForSingleObject(file->hold_thread, INFINITE);
+	(void)CloseHandle(file->hold_thread);
+	file->hold_thread = nullptr;
+}
+
 void cliprdr_file_context_free(CliprdrFileContext* file)
 {
 	if (!file)
@@ -2731,6 +2769,11 @@ void cliprdr_file_context_free(CliprdrFileContext* file)
 	if (file->apple_lock_initialized)
 		DeleteCriticalSection(&file->apple_lock);
 #endif
+	if (file->hold_stop)
+		(void)SetEvent(file->hold_stop);
+	join_hold_thread(file);
+	if (file->hold_stop)
+		(void)CloseHandle(file->hold_stop);
 	HashTable_Free(file->local_streams);
 	winpr_RemoveDirectory(file->path);
 	free(file->path);
@@ -2768,6 +2811,7 @@ static void cliprdr_local_file_free(CliprdrLocalFile* file)
 		WLog_Print(file->context->log, WLOG_DEBUG, "closing file %s, discarding entry", file->name);
 		(void)fclose(file->fp);
 	}
+	release_held_file(file);
 	free(file->name);
 	*file = empty;
 }
@@ -3040,6 +3084,8 @@ CliprdrFileContext* cliprdr_file_context_new(void* context)
 
 	file->log = WLog_Get(CLIENT_TAG("common.cliprdr.file"));
 	file->clipboard = context;
+	file->hold_limit = 5000;
+	file->hold_silence = local_paste_silence;
 
 	file->local_streams = HashTable_New(FALSE);
 	if (!file->local_streams)
@@ -3185,10 +3231,6 @@ BOOL cliprdr_file_context_update_client_data(CliprdrFileContext* file, const cha
 }
 
 #ifndef _WIN32
-/* How long a paste can go without a read and still count as running. The server does not tell
- * when a paste ends, and the user may have to answer a question first. */
-static const UINT64 local_paste_silence = 120000;
-
 typedef struct
 {
 	CliprdrFileContext* context;
@@ -3198,6 +3240,8 @@ typedef struct
 	size_t skippedLinks;
 	size_t maxEntries;
 	UINT64 deadline; /* 0 for none */
+	size_t holds;     /* how many more files may stay open */
+	int nextFd;
 	struct stat root; /* of the copied item */
 	char* name;      /* of a refused file */
 	size_t nameSize;
@@ -3272,6 +3316,50 @@ static CLIPRDR_LOCAL_FILES_ERROR list_local_entry(LocalListing* list, const char
 	return CLIPRDR_LOCAL_FILES_OK;
 }
 
+/* Whether the file is only in the cloud. Opening it could download it. */
+static BOOL is_dataless(const struct stat* info)
+{
+#if defined(SF_DATALESS)
+	return (info->st_flags & SF_DATALESS) != 0;
+#else
+	WINPR_UNUSED(info);
+	return FALSE;
+#endif
+}
+
+/* Keeps the last listed file open, so the server gets what was copied also when the file is replaced
+ * or deleted before it is read. Apps replace a file when they save it. Closes fd. */
+static void hold_local_file(LocalListing* list, int fd)
+{
+	CliprdrLocalFile* f = &list->files[list->count - 1];
+	if ((list->holds > 0) && (f->size > 0))
+	{
+		/* Low numbers stay free for code that uses select(). */
+		f->fd = fcntl(fd, F_DUPFD_CLOEXEC, list->nextFd);
+		f->held = f->fd >= 0;
+		if (f->held)
+		{
+			list->nextFd = f->fd + 1;
+			list->holds--;
+		}
+		else
+			list->holds = 0;
+	}
+	(void)close(fd);
+}
+
+/* Makes room for the files that stay open. Apps on macOS start with a limit of 256. */
+static void raise_file_limit(size_t holds)
+{
+	struct rlimit limit = WINPR_C_ARRAY_INIT;
+	/* Earlier lists may still be in use. */
+	const rlim_t wanted = (rlim_t)(FD_SETSIZE + (3 * holds));
+	if ((holds == 0) || (getrlimit(RLIMIT_NOFILE, &limit) != 0) || (limit.rlim_cur >= wanted))
+		return;
+	limit.rlim_cur = (limit.rlim_max < wanted) ? limit.rlim_max : wanted;
+	(void)setrlimit(RLIMIT_NOFILE, &limit);
+}
+
 /* Lists what is inside a folder. Closes fd. */
 static CLIPRDR_LOCAL_FILES_ERROR list_local_folder(LocalListing* list, int fd, const char* path,
                                                    size_t relative)
@@ -3326,14 +3414,35 @@ static CLIPRDR_LOCAL_FILES_ERROR list_local_folder(LocalListing* list, int fd, c
 		if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode))
 			continue;
 
+		int file = -1;
+		if (S_ISREG(info.st_mode) && !is_dataless(&info))
+		{
+			file = openat(dirfd(dir), name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+			if ((file < 0) && (errno == ENOENT))
+				continue; /* deleted just now */
+			if ((file < 0) || (fstat(file, &info) != 0) || !S_ISREG(info.st_mode))
+			{
+				if (file >= 0)
+					(void)close(file);
+				rc = refuse_local_file(list, name, CLIPRDR_LOCAL_FILES_UNREADABLE);
+				break;
+			}
+		}
+
 		char* child = nullptr;
 		size_t length = 0;
 		if (winpr_asprintf(&child, &length, "%s/%s", path, name) < 0)
 		{
+			if (file >= 0)
+				(void)close(file);
 			rc = CLIPRDR_LOCAL_FILES_FAILED;
 			break;
 		}
 		rc = list_local_entry(list, child, relative, &info);
+		if ((rc == CLIPRDR_LOCAL_FILES_OK) && (file >= 0))
+			hold_local_file(list, file);
+		else if (file >= 0)
+			(void)close(file);
 		if ((rc == CLIPRDR_LOCAL_FILES_OK) && S_ISDIR(info.st_mode))
 			rc = list_local_folder(
 			    list, openat(dirfd(dir), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC),
@@ -3367,10 +3476,21 @@ static CLIPRDR_LOCAL_FILES_ERROR list_local_uri(LocalListing* list, const char* 
 	{
 		const size_t relative = (size_t)(slash - path) + 1;
 		struct stat* root = &list->root;
-		if ((stat(path, root) != 0) || (!S_ISREG(root->st_mode) && !S_ISDIR(root->st_mode)))
-			rc = refuse_local_file(list, &path[relative], CLIPRDR_LOCAL_FILES_UNREADABLE);
-		else
+		int file = -1;
+		BOOL readable = (stat(path, root) == 0) && (S_ISREG(root->st_mode) || S_ISDIR(root->st_mode));
+		if (readable && S_ISREG(root->st_mode) && !is_dataless(root))
+		{
+			file = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+			readable = (file >= 0) && (fstat(file, root) == 0) && S_ISREG(root->st_mode);
+		}
+		if (readable)
 			rc = list_local_entry(list, path, relative, root);
+		else
+			rc = refuse_local_file(list, &path[relative], CLIPRDR_LOCAL_FILES_UNREADABLE);
+		if ((rc == CLIPRDR_LOCAL_FILES_OK) && (file >= 0))
+			hold_local_file(list, file);
+		else if (file >= 0)
+			(void)close(file);
 		if ((rc == CLIPRDR_LOCAL_FILES_OK) && S_ISDIR(root->st_mode))
 			rc = list_local_folder(list, open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC), path,
 			                       relative);
@@ -3460,7 +3580,7 @@ static CliprdrLocalStream* local_stream_in_use(CliprdrFileContext* file)
 	const UINT32 lockId = file->local_lock_id;
 	CliprdrLocalStream* stream = HashTable_GetItemValue(file->local_streams, &lockId);
 	if (!stream || (stream->unfinished == 0) || (stream->lastRead == 0) ||
-	    (GetTickCount64() - stream->lastRead > local_paste_silence))
+	    (GetTickCount64() - stream->lastRead > file->hold_silence))
 		return nullptr;
 	return stream;
 }
@@ -3488,6 +3608,65 @@ static BOOL answer_from_list_in_use(CliprdrFileContext* file, const BYTE* hash, 
 	return TRUE;
 }
 
+/* Closes the files of a list the server stopped reading, and finds when to look again. */
+static BOOL release_idle_files(WINPR_ATTR_UNUSED const void* key, void* value, void* arg)
+{
+	CliprdrLocalStream* stream = value;
+	UINT64* next = arg;
+	const UINT64 last = (stream->lastRead > stream->listed) ? stream->lastRead : stream->listed;
+	const UINT64 end = last + stream->context->hold_silence;
+	const BOOL idle = GetTickCount64() > end;
+	for (size_t x = 0; x < stream->count; x++)
+	{
+		CliprdrLocalFile* f = &stream->files[x];
+		if (f->held && idle)
+			release_held_file(f);
+		else if (f->held)
+		{
+			if (end < *next)
+				*next = end;
+			break;
+		}
+	}
+	return TRUE;
+}
+
+static DWORD WINAPI hold_thread(LPVOID arg)
+{
+	CliprdrFileContext* file = arg;
+	for (;;)
+	{
+		UINT64 next = UINT64_MAX;
+		HashTable_Lock(file->local_streams);
+		(void)HashTable_Foreach(file->local_streams, release_idle_files, &next);
+		file->hold_thread_done = next == UINT64_MAX;
+		HashTable_Unlock(file->local_streams);
+		if (next == UINT64_MAX)
+			break;
+		const UINT64 now = GetTickCount64();
+		const DWORD wait = (next > now) ? (DWORD)(next - now) + 1 : 1;
+		if (WaitForSingleObject(file->hold_stop, wait) != WAIT_TIMEOUT)
+			break;
+	}
+	return 0;
+}
+
+/* Without the thread the files stay open until the server unlocks the list. */
+static void start_hold_thread(CliprdrFileContext* file)
+{
+	if (file->hold_thread && !file->hold_thread_done)
+		return;
+	join_hold_thread(file);
+	if (!file->hold_stop)
+		file->hold_stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (!file->hold_stop)
+		return;
+	file->hold_thread_done = FALSE;
+	file->hold_thread = CreateThread(nullptr, 0, hold_thread, file, 0, nullptr);
+	if (!file->hold_thread)
+		WLog_Print(file->log, WLOG_WARN, "could not watch the open files");
+}
+
 static CLIPRDR_LOCAL_FILES_ERROR set_local_listing(CliprdrFileContext* file, LocalListing* list,
                                                    const BYTE* hash, size_t length,
                                                    FILEDESCRIPTORW** descriptors, UINT32* count)
@@ -3513,8 +3692,10 @@ static CLIPRDR_LOCAL_FILES_ERROR set_local_listing(CliprdrFileContext* file, Loc
 	list->files = nullptr;
 	list->count = 0;
 	memcpy(stream->hash, hash, length);
+	stream->listed = GetTickCount64();
 	stream->lastRead = 0;
 	reset_local_reads(stream);
+	start_hold_thread(file);
 	return describe_local_files(stream, descriptors, count);
 }
 #endif
@@ -3554,8 +3735,11 @@ cliprdr_file_context_list_local_files(CliprdrFileContext* file, const char* uris
 	LocalListing list = { .context = file,
 		                  .maxEntries = maxEntries,
 		                  .deadline = maxMilliseconds ? GetTickCount64() + maxMilliseconds : 0,
+		                  .holds = file->hold_limit,
+		                  .nextFd = FD_SETSIZE,
 		                  .name = name,
 		                  .nameSize = nameSize };
+	raise_file_limit(list.holds);
 	rc = list_local_uris(&list, uris, size);
 	if (list.skippedLinks > 0)
 		WLog_Print(file->log, WLOG_INFO, "skipped %" PRIuz " symbolic links inside copied folders",
@@ -3701,6 +3885,14 @@ void cliprdr_file_context_set_local_read_callbacks(CliprdrFileContext* file,
 	file->local_read = read;
 	file->local_unlocked = unlocked;
 	file->local_userdata = userdata;
+}
+
+void cliprdr_file_context_set_local_file_holding(CliprdrFileContext* file, size_t limit,
+                                                 UINT32 maxSilence)
+{
+	WINPR_ASSERT(file);
+	file->hold_limit = limit;
+	file->hold_silence = maxSilence;
 }
 
 const char* cliprdr_file_context_get_local_path(CliprdrFileContext* file, UINT32 clipDataId,

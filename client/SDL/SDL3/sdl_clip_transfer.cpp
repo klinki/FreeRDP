@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "sdl_clip_transfer.hpp"
 
+#include <type_traits>
+#include <memory>
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -17,6 +19,10 @@
 
 #include <winpr/string.h>
 #include <freerdp/utils/cliprdr_utils.h>
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 
 namespace
 {
@@ -74,9 +80,33 @@ namespace
 		return components;
 	}
 
-	/* Mac volumes usually ignore case. */
-	std::string lowerCase(std::string text)
+	/* The same for names a Mac volume usually takes for one: it ignores case, and whether an
+	 * accented letter is one character or two. Sheltie compares names the same way. */
+	std::string nameKey(std::string text)
 	{
+#if defined(__APPLE__)
+		using Text = std::unique_ptr<std::remove_pointer_t<CFMutableStringRef>, decltype(&CFRelease)>;
+		const Text name(CFStringCreateMutable(nullptr, 0), CFRelease);
+		if (name)
+		{
+			CFStringAppendCString(name.get(), text.c_str(), kCFStringEncodingUTF8);
+			CFStringNormalize(name.get(), kCFStringNormalizationFormC);
+			CFStringLowercase(name.get(), nullptr);
+			const auto length = CFStringGetLength(name.get());
+			std::string key(static_cast<std::size_t>(
+			                    CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8)),
+			                '\0');
+			CFIndex used = 0;
+			if ((length > 0) &&
+			    (CFStringGetBytes(name.get(), CFRangeMake(0, length), kCFStringEncodingUTF8, 0,
+			                      false, reinterpret_cast<UInt8*>(key.data()),
+			                      static_cast<CFIndex>(key.size()), &used) == length))
+			{
+				key.resize(static_cast<std::size_t>(used));
+				return key;
+			}
+		}
+#endif
 		for (auto& c : text)
 			if (c >= 'A' && c <= 'Z')
 				c = static_cast<char>(c - 'A' + 'a');
@@ -343,7 +373,7 @@ bool SdlClipFileList::hasSameNames() const
 {
 	std::unordered_set<std::string> paths;
 	return std::any_of(files.begin(), files.end(), [&paths](const auto& file) {
-		return !paths.insert(lowerCase(file.path)).second;
+		return !paths.insert(nameKey(file.path)).second;
 	});
 }
 
@@ -361,7 +391,7 @@ SdlClipTransfer::SdlClipTransfer(SdlClipFileList list, int destination, SdlClipS
 {
 	for (const auto& file : _list.files)
 	{
-		const auto path = lowerCase(file.path);
+		const auto path = nameKey(file.path);
 		for (auto end = path.find('/'); end != std::string::npos; end = path.find('/', end + 1))
 			_listedPaths.insert(path.substr(0, end));
 		_listedPaths.insert(path);
@@ -503,7 +533,7 @@ SdlClipTransfer::Outcome SdlClipTransfer::prepare()
 bool SdlClipTransfer::takenByList(const std::string& folder, const std::string& candidate,
                                   unsigned attempt) const
 {
-	return (attempt > 1) && (_listedPaths.count(lowerCase(joined(folder, candidate))) > 0);
+	return (attempt > 1) && (_listedPaths.count(nameKey(joined(folder, candidate))) > 0);
 }
 
 int SdlClipTransfer::openFolder(int parent, const std::string& path)

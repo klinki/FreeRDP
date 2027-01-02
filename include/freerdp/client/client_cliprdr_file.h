@@ -186,9 +186,16 @@ extern "C"
 	 *
 	 * An alternative to \b cliprdr_file_context_update_client_data and a conversion by WinPR,
 	 * which read the folders twice. The list returned here is the one later reads refer to, so an
-	 * index always means the same file. Links inside folders are left out, and reads do not
-	 * follow links that replaced something later. While the server still reads files of the same
-	 * URI list under the same lock, it gets the list it already has.
+	 * index always means the same file. Links inside folders are left out.
+	 *
+	 * The files stay open until the server has read them, so it gets what was listed also when a
+	 * file is replaced or deleted meanwhile. See \b cliprdr_file_context_set_local_file_holding.
+	 * Files beyond that limit are opened again for each read, which fails for a replaced or deleted
+	 * file, and for one behind a link that was not there before. The server never gets more of a
+	 * file than the size in the list, and a read fails when the file became shorter.
+	 *
+	 * While the server still reads files of the same URI list under the same lock, it gets the
+	 * list it already has.
 	 *
 	 * \param uris a text/uri-list
 	 * \param maxEntries the limit for files and folders, 0 for none
@@ -203,6 +210,13 @@ extern "C"
 	    CliprdrFileContext* file, const char* uris, size_t size, size_t maxEntries,
 	    UINT32 maxMilliseconds, FILEDESCRIPTORW** descriptors, UINT32* count, char* name,
 	    size_t nameSize);
+
+	/** Limits how many files of a list stay open (5000 by default), and for how many milliseconds
+	 * after the last read (120000 by default). That silence also decides whether the server still
+	 * reads a list. Raises the limit of the process for open files when needed. Set it before
+	 * files are listed. */
+	FREERDP_API void cliprdr_file_context_set_local_file_holding(CliprdrFileContext* file,
+	                                                             size_t limit, UINT32 maxSilence);
 
 	/** The path of an announced local file or folder. Only valid within a read callback. */
 	WINPR_ATTR_NODISCARD
